@@ -1,0 +1,6 @@
+*.exe
+
+recordings/
+*.mjpeg
+*.mp4
+*.avi
