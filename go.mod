@@ -1,6 +1,6 @@
 module github.com/FRC-2064/Bromeliad
 
-go 1.25.4
+go 1.25.5
 
 require github.com/levifitzpatrick1/go-nt4 v0.1.1
 
