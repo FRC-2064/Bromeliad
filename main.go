@@ -3,29 +3,45 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/levifitzpatrick1/go-nt4"
 )
 
-const BaseStoragePath = "./recordings"
+var storagePath = "./recordings"
 
 func main() {
-	teamNumber := flag.Int("team", 0, "Team Number. Empty for Sim.")
+	teamNumberStr := os.Getenv("TEAM_NUMBER")
+	var robotAddress string
+
+	if teamNumberStr == "" {
+		fmt.Println("TEAM_NUMBER not set. Defaulting to Simulation (127.0.0.1)")
+		robotAddress = "127.0.0.1"
+	} else {
+		teamInt, err := strconv.Atoi(teamNumberStr)
+		if err != nil {
+			log.Fatalf("Invalid TEAM_NUMBER provided (%s): %v", teamNumberStr, err)
+		}
+		fmt.Printf("Starting Bromeliad Service for Team %d...\n", teamInt)
+		robotAddress = nt4.TeamNumberToAddress(teamInt)
+	}
+
+	envStorage := os.Getenv("RECORDING_PATH")
+	if envStorage != "" {
+		storagePath = envStorage
+	}
+	log.Printf("Recording storage path set to: %s", storagePath)
+
 	forceRecord := flag.Bool("force", false, "Force recording mode")
 	flag.Parse()
 
-	var robotAddress string
-	if *teamNumber == 0 {
-		robotAddress = "127.0.0.1"
-	} else {
-		robotAddress = nt4.TeamNumberToAddress(*teamNumber)
-	}
-	log.Printf("Target: %s", robotAddress)
+	log.Printf("Target NetworkTables: %s", robotAddress)
 
 	opts := nt4.DefaultClientOptions(robotAddress)
 	opts.Identity = "Recorder"

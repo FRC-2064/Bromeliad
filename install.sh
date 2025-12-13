@@ -9,7 +9,7 @@ if [ "$EUID" -ne 0 ]; then
   exit
 fi
 
-echo "--- Installing $SERVICE_NAME ---"
+echo "--- Installing/Updating $SERVICE_NAME ---"
 
 ARCH=$(uname -m)
 SOURCE_BIN=""
@@ -32,7 +32,7 @@ if [ ! -f "$SOURCE_BIN" ]; then
 fi
 
 if systemctl is-active --quiet $SERVICE_NAME; then
-    echo "Stopping existing service..."
+    echo "Stopping existing service to apply updates..."
     systemctl stop $SERVICE_NAME
 fi
 
@@ -40,7 +40,29 @@ echo "Installing binary to $INSTALL_DIR/$BINARY_NAME..."
 cp "$SOURCE_BIN" "$INSTALL_DIR/$BINARY_NAME"
 chmod +x "$INSTALL_DIR/$BINARY_NAME"
 
-echo "Creating service configuration..."
+echo "--- Configuration ---"
+
+read -p "Enter Team Number (Leave empty for Sim/127.0.0.1): " INPUT_TEAM
+if [ -z "$INPUT_TEAM" ]; then
+    echo " > Using Simulation Mode (127.0.0.1)"
+    ENV_TEAM=""
+else
+    echo " > Team Number set to: $INPUT_TEAM"
+    ENV_TEAM="Environment=\"TEAM_NUMBER=$INPUT_TEAM\""
+fi
+
+read -p "Enter Recording Path (Default: ./recordings): " INPUT_PATH
+if [ -z "$INPUT_PATH" ]; then
+    ENV_PATH=""
+    echo " > Using application default path"
+else
+    mkdir -p "$INPUT_PATH"
+    echo " > Recording Path set to: $INPUT_PATH"
+    ENV_PATH="Environment=\"RECORDING_PATH=$INPUT_PATH\""
+fi
+
+echo "Updating service configuration..."
+
 cat <<EOF > /etc/systemd/system/$SERVICE_NAME.service
 [Unit]
 Description=Bromeliad Service
@@ -53,6 +75,9 @@ ExecStart=$INSTALL_DIR/$BINARY_NAME
 StandardOutput=journal
 StandardError=journal
 User=root
+
+$ENV_TEAM
+$ENV_PATH
 
 [Install]
 WantedBy=multi-user.target

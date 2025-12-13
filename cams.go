@@ -95,7 +95,8 @@ func broadcastRecordState(recording bool) {
 }
 
 func (cm *CameraManager) runLoop(ctx context.Context, client *nt4.Client) {
-	camDir := filepath.Join(BaseStoragePath, cm.Name)
+	camDir := filepath.Join(storagePath, cm.Name)
+
 	if _, err := os.Stat(camDir); os.IsNotExist(err) {
 		os.MkdirAll(camDir, 0755)
 	}
@@ -153,7 +154,7 @@ func (cm *CameraManager) recordSession(ctx context.Context, client *nt4.Client, 
 	case err := <-done:
 		if err != nil {
 			if exitError, ok := err.(*exec.ExitError); ok && exitError.ExitCode() != -1 {
-				log.Printf("[%s] Error: %v", cm.Name, err)
+				log.Printf("[%s] FFmpeg Error: %v", cm.Name, err)
 			}
 		}
 	}
