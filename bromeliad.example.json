@@ -1,0 +1,64 @@
+{
+  "instance": {
+    "name": "robot-coprocessor",
+    "profile": "orangepi5-armbian"
+  },
+  "nt": {
+    "team_number": 2064,
+    "port": 5810,
+    "client_name": "Bromeliad",
+    "source_profile": "wpilib-2026-fmsinfo",
+    "numeric_compatibility": true,
+    "command_capacity": 256,
+    "inbound_capacity": 256,
+    "dial_timeout": "5s"
+  },
+  "recording": {
+    "mode": "auto",
+    "trigger": "fms-attached-or-enabled",
+    "linger_duration": "20s",
+    "on_control_unknown": "continue-existing",
+    "control_unknown_grace": "30s"
+  },
+  "cameras": {
+    "max_admitted": 4,
+    "max_candidates": 8,
+    "preferred_networks": [
+      "10.20.64.0/24"
+    ],
+    "allow_localhost": false,
+    "allow_https": false,
+    "static_sources": []
+  },
+  "media": {
+    "profile": "http-mjpeg-copy-matroska",
+    "ffmpeg_path": "ffmpeg",
+    "ffprobe_path": "ffprobe",
+    "segment_target_duration": "300s",
+    "max_segment_bytes": 2147483648,
+    "connect_timeout": "10s",
+    "watchdog_timeout": "10s",
+    "stop_timeout": "10s",
+    "whole_service_stop_timeout": "30s",
+    "max_retry_backoff": "30s"
+  },
+  "storage": {
+    "recording_root": "/var/lib/bromeliad/recordings",
+    "reserve_bytes": 2147483648,
+    "resume_reserve_bytes": 3221225472,
+    "checkpoint_interval": "10s",
+    "retention_enabled": false,
+    "max_retained_sessions": 0
+  },
+  "observability": {
+    "log_level": "info",
+    "nt_status_prefix": "/Bromeliad",
+    "status_publish_interval": "1s"
+  },
+  "resources": {
+    "max_log_line_bytes": 16384,
+    "max_journal_bytes": 8388608,
+    "max_url_bytes": 2048,
+    "max_camera_name_bytes": 1024
+  }
+}

@@ -1,110 +1,146 @@
+// Bromeliad is a dedicated Linux recording appliance for FRC robot coprocessors.
+// It watches NetworkTables for robot/FMS state and CameraServer announcements,
+// and streams video directly from camera servers to local storage via FFmpeg.
 package main
 
 import (
-	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
-	"time"
 
-	"github.com/levifitzpatrick1/go-nt4"
+	"github.com/FRC-2064/Bromeliad/internal/config"
+	"github.com/FRC-2064/Bromeliad/internal/model"
+	"github.com/FRC-2064/Bromeliad/internal/service"
 )
 
-var storagePath = "./recordings"
+// Version is stamped at build time via -ldflags "-X main.Version=...".
+var Version = "v2.0.0-rewrite"
 
 func main() {
-	teamNumberStr := os.Getenv("TEAM_NUMBER")
-	var robotAddress string
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "bromeliad: %v\n", err)
+		os.Exit(1)
+	}
+}
 
-	if teamNumberStr == "" {
-		fmt.Println("TEAM_NUMBER not set. Defaulting to Simulation (127.0.0.1)")
-		robotAddress = "127.0.0.1"
-	} else {
-		teamInt, err := strconv.Atoi(teamNumberStr)
+func run() error {
+	fs := flag.NewFlagSet("bromeliad", flag.ContinueOnError)
+
+	configPath := fs.String("config", "", "path to JSON configuration file")
+	teamNum := fs.Int("team", 0, "FRC team number; derives 10.TE.AM.2")
+	serverAddr := fs.String("server", "", "NetworkTables server address override")
+	port := fs.Int("port", 0, "NetworkTables server port override")
+	recPath := fs.String("path", "", "storage recording root directory")
+	modeStr := fs.String("mode", "", "recording mode override: auto, force, off")
+	checkMode := fs.Bool("check", false, "validate configuration and system dependencies, then exit")
+	showVersion := fs.Bool("version", false, "print version information and exit")
+
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	if *showVersion {
+		fmt.Printf("bromeliad %s\n", Version)
+		return nil
+	}
+
+	// 1. Load initial configuration
+	var cfg config.Config
+	var err error
+	if *configPath != "" {
+		cfg, err = config.LoadFromFile(*configPath)
 		if err != nil {
-			log.Fatalf("Invalid TEAM_NUMBER provided (%s): %v", teamNumberStr, err)
+			return fmt.Errorf("failed to load config file %q: %w", *configPath, err)
 		}
-		fmt.Printf("Starting Bromeliad Service for Team %d...\n", teamInt)
-		robotAddress = nt4.TeamNumberToAddress(teamInt)
+	} else {
+		cfg, err = config.NormalizeConfig(config.Config{})
+		if err != nil {
+			return fmt.Errorf("failed to load default config: %w", err)
+		}
 	}
 
-	envStorage := os.Getenv("RECORDING_PATH")
-	if envStorage != "" {
-		storagePath = envStorage
+	// 2. Apply CLI overrides
+	if *teamNum > 0 {
+		cfg.NT.TeamNumber = *teamNum
+		addr, err := config.DeriveRobotAddress(*teamNum)
+		if err != nil {
+			return err
+		}
+		cfg.NT.ServerAddress = addr
 	}
-	log.Printf("Recording storage path set to: %s", storagePath)
-
-	forceRecord := flag.Bool("force", false, "Force recording mode")
-	flag.Parse()
-
-	log.Printf("Target NetworkTables: %s", robotAddress)
-
-	opts := nt4.DefaultClientOptions(robotAddress)
-	opts.Identity = "Recorder"
-	opts.OnConnect = func() { log.Println("NT4 Connected") }
-	opts.OnDisconnect = func() { log.Println("NT4 Disconnected") }
-
-	client := nt4.NewClient(opts)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go func() {
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-		<-sigChan
-		log.Println("\nShutdown signal received...")
-		cancel()
-	}()
-
-	if *forceRecord {
-		broadcastRecordState(true)
+	if *serverAddr != "" {
+		cfg.NT.ServerAddress = *serverAddr
+	}
+	if *port > 0 {
+		cfg.NT.Port = *port
+	}
+	if *recPath != "" {
+		cfg.Storage.RecordingRoot = *recPath
+	}
+	if *modeStr != "" {
+		cfg.Recording.Mode = model.Mode(*modeStr)
 	}
 
-	var wasFMSAttached bool = false
+	cfg, err = config.NormalizeConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("invalid effective configuration: %w", err)
+	}
 
-	client.SubscribeWithPrefix("/FMSInfo/", func(topic *nt4.Topic, ts int64, val any) {
-		if *forceRecord {
-			return
+	// 3. Verify media dependencies
+	if err := CheckFFmpeg(); err != nil {
+		if *checkMode {
+			fmt.Printf("Dependency check failed: %v\n", err)
+			return err
 		}
+		return err
+	}
 
-		if topic.Name == "/FMSInfo/FMSControlData" {
-			floatVal, ok := val.(float64)
-			if !ok {
-				return
-			}
-			controlWord := int64(floatVal)
+	if *checkMode {
+		fmt.Printf("Configuration check: OK (profile: %s, mode: %s, server: %s:%d, root: %s)\n",
+			cfg.Instance.Profile, cfg.Recording.Mode, cfg.NT.ServerAddress, cfg.NT.Port, cfg.Storage.RecordingRoot)
+		return nil
+	}
 
-			isAttached := isFMSAttached(controlWord)
+	// 4. Initialize logger
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: cfg.Observability.LogLevel,
+	}))
+	slog.SetDefault(logger)
 
-			if isAttached && !wasFMSAttached {
-				log.Println(">> MATCH CYCLE DETECTED (FMS Connected). Starting Recording.")
-				broadcastRecordState(true)
-			} else if !isAttached && wasFMSAttached {
-				log.Println("<< MATCH CYCLE ENDED (FMS Disconnected). Stopping Recording.")
-				broadcastRecordState(false)
-			}
+	slog.Info("starting bromeliad",
+		"version", Version,
+		"instance", cfg.Instance.Name,
+		"profile", cfg.Instance.Profile,
+		"server", fmt.Sprintf("%s:%d", cfg.NT.ServerAddress, cfg.NT.Port),
+		"mode", cfg.Recording.Mode,
+		"path", cfg.Storage.RecordingRoot,
+	)
 
-			wasFMSAttached = isAttached
-		}
-	})
+	// 5. Instantiate and start service
+	svc, err := service.NewService(cfg, nil)
+	if err != nil {
+		return fmt.Errorf("failed to initialize service: %w", err)
+	}
+	defer svc.Close()
 
-	client.SubscribeWithPrefix("/CameraPublisher/", func(topic *nt4.Topic, ts int64, val any) {
-		findCams(ctx, client, topic, val)
-	})
+	if err := svc.Start(); err != nil {
+		return fmt.Errorf("failed to start service: %w", err)
+	}
 
-	go func() {
-		if err := client.ConnectWithRetry(ctx); err != nil {
-			if ctx.Err() == nil {
-				log.Fatalf("Connect failed: %v", err)
-			}
-		}
-	}()
+	// 6. Wait for OS signals for graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	<-ctx.Done()
-	time.Sleep(500 * time.Millisecond)
-	log.Println("Exited.")
+	sig := <-sigChan
+	slog.Info("received shutdown signal", "signal", sig.String())
+
+	// svc.Close() is called via defer
+	return nil
 }

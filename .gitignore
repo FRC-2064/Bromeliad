@@ -1,6 +1,22 @@
+# Build output
+/bromeliad
+/Bromeliad
+/bromeliad-linux-*
 *.exe
+checksums.txt
 
+# Local development against a go-nt4 checkout next to this repo. CI and release
+# builds resolve the tagged version from go.mod instead.
+go.work
+go.work.sum
+
+# Recordings
 recordings/
+*.mkv
 *.mjpeg
 *.mp4
 *.avi
+
+# Test and coverage output
+*.test
+*.out

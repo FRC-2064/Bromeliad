@@ -1,8 +1,8 @@
 module github.com/FRC-2064/Bromeliad
 
-go 1.25.5
+go 1.23.0
 
-require github.com/levifitzpatrick1/go-nt4 v0.1.1
+require github.com/levifitzpatrick1/go-nt4 v0.2.0
 
 require (
 	github.com/gorilla/websocket v1.5.3 // indirect
