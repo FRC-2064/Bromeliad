@@ -31,24 +31,65 @@ recordings/
             ffmpeg.0001.log            # FFmpeg stderr diagnostic log
 ```
 
-## Installation
+## Coprocessor Setup Guide (Raspberry Pi, Orange Pi, & Linux SBCs)
 
-Download the release binary for your coprocessor's architecture (`bromeliad-linux-arm64` or `bromeliad-linux-amd64`) along with `install.sh`, and run:
+Bromeliad is designed to run headless as a hardened, power-loss resilient recording appliance on any Linux single-board computer (SBC) or coprocessor (such as Raspberry Pi 4/5, Orange Pi 5, RUBIK Pi 3, Radxa ROCK, or x86 mini-PCs).
+
+### 1. Hardware & Electrical Preparation
+- **Power supply**: Power the SBC using a dedicated, regulated 5V power converter (e.g. 5V/4A–5A buck converter wired directly to the PDP/PDH), **never** from the roboRIO's USB ports. Coprocessors will brown out during motor acceleration spikes if power is shared or under-rated.
+- **Storage**: While microSD cards are fine for bench testing, an external USB 3.0 SSD or NVMe drive (e.g. on Orange Pi 5 / Pi 5 NVMe base) is strongly recommended for competition to prevent SD flash wear and handle high-bandwidth multi-camera video streams.
+- **Robot network**: Connect the board's Ethernet port to the robot network switch (e.g. Brainboxes, Zebra, or radio auxiliary port). Assign a static IP address on your team's subnet (e.g., `10.TE.AM.xx` with netmask `255.255.255.0` and gateway `10.TE.AM.1`).
+
+### 2. OS & System Dependencies
+1. Flash a 64-bit Linux distribution (e.g., **Raspberry Pi OS Lite 64-bit**, **Armbian Minimal**, or **Ubuntu Server 24.04 ARM64**). A headless / minimal image is preferred to save CPU and RAM.
+2. Boot the board, SSH in, and verify/install `ffmpeg` and `curl`:
+   ```bash
+   sudo apt update && sudo apt install -y ffmpeg curl
+   ```
+
+### 3. Installation
+
+Download the release binary for your SBC architecture (`bromeliad-linux-arm64` for Raspberry Pi / Orange Pi / ARM SBCs, or `bromeliad-linux-amd64` for x86 mini-PCs) along with `install.sh`:
 
 ```bash
+# On your coprocessor:
+curl -LO https://github.com/FRC-2064/Bromeliad/releases/latest/download/bromeliad-linux-arm64
+curl -LO https://github.com/FRC-2064/Bromeliad/releases/latest/download/install.sh
+chmod +x install.sh
 sudo ./install.sh
 ```
 
 The installer:
-1. Verifies that `ffmpeg` is available on the system.
-2. Creates an unprivileged dedicated system user (`bromeliad`).
-3. Installs the binary to `/usr/local/bin/bromeliad`.
-4. Writes and activates a hardened systemd unit (`/etc/systemd/system/bromeliad.service`).
+1. Verifies that `ffmpeg` and systemd are available.
+2. Prompts for your **Team Number** (automatically configuring NetworkTables to derive `10.TE.AM.2` for your roboRIO).
+3. Prompts for your **Recording Path** (defaults to `/var/lib/bromeliad/recordings`, or point it to your mounted external drive such as `/mnt/ssd/recordings`).
+4. Creates an unprivileged dedicated system user (`bromeliad`) with locked-down directory permissions.
+5. Installs the binary to `/usr/local/bin/bromeliad`.
+6. Writes and starts a hardened systemd service (`/etc/systemd/system/bromeliad.service`).
 
-To follow service logs:
+### 4. Verification & Testing
+
+- **Check service status**:
+  ```bash
+  systemctl status bromeliad
+  ```
+- **Follow live service logs**:
+  ```bash
+  journalctl -u bromeliad -f
+  ```
+- **Run dry-run configuration self-check**:
+  ```bash
+  bromeliad -check -team 2064
+  ```
+- **Monitor NetworkTables telemetry**: Open WPILib **Glass** or **OutlineViewer** on your Driver Station laptop, inspect `/Bromeliad/default/Status`, and verify camera discovery, connection state, and storage capacity.
+
+### 5. Retrieving Match Footage in the Pit
+
+To offload recordings between matches, pull them over the robot network using `scp` or `rsync` from your pit laptop:
 
 ```bash
-journalctl -u bromeliad -f
+# Replace 'pi' and '10.TE.AM.xx' with your coprocessor user and IP
+scp -r pi@10.TE.AM.xx:/var/lib/bromeliad/recordings ./match_footage/
 ```
 
 ## Configuration
