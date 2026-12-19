@@ -1,82 +1,80 @@
 # Bromeliad
 
-Bromeliad is a dedicated Linux recording appliance for FRC robot coprocessors (such as the Orange Pi 5 and RUBIK Pi 3). It discovers CameraServer streams via NetworkTables 4.1, automatically triggers recording during matches or enabled practice sessions, and copies video directly to local storage via FFmpeg.
+Say we missed a pickup in auto. We can go through the robot logs and see that the intake was running, but that still doesn't tell us if we drove right by the game piece. It would be nice to have the video from that match sitting right next to the logs.
 
-Video travels directly over the robot LAN from camera servers to local storage—**NetworkTables carries discovery, robot state, and status telemetry, never camera video.**
+Bromeliad is what we use on Team 2064 to record the cameras on the robot. It gets the camera addresses and the robot state over NetworkTables, then FFmpeg pulls the MJPEG streams directly from CameraServer and saves them as `.mkv` files on the coprocessor. We already have compressed frames coming off the cameras, so we can get away with copying them and doing any conversion we want later in the pit.
 
-## Key Features
-
-- **Stream Copy First**: Copies multipart MJPEG directly into Matroska (`.mkv`) using `-c:v copy`. There is no live re-encoding overhead, preserving full sensor quality with minimal coprocessor CPU and thermals.
-- **Power-Loss Resilient**: Designed on the reality that robot power is cut with a breaker. Files are segmented with continuous input (300 s soft target), metadata commits are atomic, and unfinalized sessions are tracked with `.inprogress` markers.
-- **Truthful Telemetry**: Decouples recording intent from actual capture health. A running process PID is not assumed to be recording; telemetry reports `recording: true` only when a camera demonstrates verified frame and byte progress.
-- **Collision-Safe Discovery**: Uses full NetworkTables topic identities and deterministic hash suffixes so cameras with similar names (e.g. `Front Left` vs `Front_Left`) never collide or overwrite each other.
-- **Outage Continuity**: Retains and retries capturing cameras during transient NetworkTables disconnects, without admitting unverified new endpoints until connection and control return.
-- [Kapok](https://github.com/FRC-2064/Kapok) runs the dashboard and copies finished sessions from the recorder API on port 5805. The robot can record while the pit PC is offline.
-
-## What Recordings Look Like on Disk
-
-```text
-recordings/
-  .bromeliad-root.json                 # root identity and schema version
-  .lock                                # exclusive advisory lock
-  sessions/
-    20260314_153207_a1b2c3d4/          # stable chronological session ID
-      session.json                     # Schema 2 session summary and match metadata
-      .inprogress                      # present while capture or finalization is active
-      events/                          # rotated diagnostic journal
-      cameras/
-        Front_Left_7d2f9a10/           # camera name with collision-prevention hash
-          0001/                        # attempt generation
-            000001.mkv                 # finalized segment
-            000001.segment.json        # segment sidecar (PTS span, frames, bytes)
-            ffmpeg.0001.log            # FFmpeg stderr diagnostic log
-```
-
-## Installation
-
-Download the release binary for your coprocessor's architecture (`bromeliad-linux-arm64` or `bromeliad-linux-amd64`) along with `install.sh`, and run:
-
-```bash
-sudo ./install.sh
-```
-
-The installer:
-1. Verifies that `ffmpeg` is available on the system.
-2. Creates an unprivileged dedicated system user (`bromeliad`).
-3. Installs the binary to `/usr/local/bin/bromeliad`.
-4. Writes and activates a hardened systemd unit (`/etc/systemd/system/bromeliad.service`).
-
-To follow service logs:
-
-```bash
-journalctl -u bromeliad -f
-```
-
-## Configuration
-
-Bromeliad supports canonical JSON configuration files, command-line flags, and environment variables. Command-line flags override configuration file settings.
-
-See [`bromeliad.example.json`](bromeliad.example.json) for a complete configuration example.
-
-### CLI Flags
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `-config PATH` | `""` | Path to canonical JSON configuration file. |
-| `-team INT` | `0` | FRC team number; automatically derives `10.TE.AM.2`. |
-| `-server ADDR` | `127.0.0.1` | NetworkTables server address (overrides `-team`). |
-| `-port INT` | `5810` | NetworkTables server port. |
-| `-path PATH` | `./recordings` | Directory where session folders are written. |
-| `-mode MODE` | `auto` | Operating mode: `auto` (follows trigger), `force` (continuous), `off`. |
-| `-http ADDR` | `:5805` | Recorder API listen address (use `off` to disable). |
-| `-check` | `false` | Validates configuration and system dependencies, then exits. |
-| `-version` | `false` | Prints version information and exits. |
-
-## Moving the dashboard to Kapok
+Bromeliad runs on the robot. [Kapok](https://github.com/FRC-2064/Kapok) runs on the pit PC and pulls the finished recordings over HTTP. We can shut down the pit PC, take the robot out for a practice match and get the footage when we get back.
 
 If you're updating from a combined build, the old `bromeliad pit` and `bromeliad presenter` commands have moved to `kapok` and `kapok presenter`. The recorder still uses port 5805. The dashboard lives on the pit PC at [127.0.0.1:5806](http://127.0.0.1:5806).
 
 Keep your recording directory and NetworkTables settings when upgrading. Bromeliad accepts the old `http.roborio_*` settings but ignores them. Configure roboRIO log access in Kapok and remove any saved credentials from the robot configuration.
+
+## Installing it on the robot
+
+Put [install.sh](install.sh) and the matching Linux binary in the same directory on the coprocessor. Use `bromeliad-linux-arm64` for a 64-bit Orange Pi 5 or RUBIK Pi 3 and `bromeliad-linux-amd64` for x86-64. On a systemd machine, run the following from that directory.
+
+```sh
+sudo bash install.sh
+journalctl -u bromeliad -f
+```
+
+Enter `2064` when it asks for the team. Leaving it blank on a fresh install points NetworkTables at localhost for simulation. Give it a dedicated recording directory. The installer changes ownership of that directory and everything in it to the `bromeliad` service account. It defaults to `/var/lib/bromeliad/recordings`.
+
+The script checks for FFmpeg, installs `/usr/local/bin/bromeliad`, writes [the systemd service](install.sh) and starts it. Check `systemctl cat bromeliad` after an update. The installer rewrites the unit and currently asks how much space to leave free without passing that answer to the recorder. The default reserve is 2 GiB.
+
+For more control, start with [bromeliad.example.json](bromeliad.example.json). Run this from a checkout with a local build and FFmpeg on your path.
+
+```sh
+./bromeliad -config bromeliad.example.json -check
+```
+
+That checks the settings and finds FFmpeg. You still need to verify the recording drive and the cameras. To use a JSON file with systemd, include `-config` and its absolute path in the service's `ExecStart`. Command line settings take precedence.
+
+| Recorder flags | What they do |
+| --- | --- |
+| `-team 2064`, `-server`, `-port` | Team 2064 gives us `10.20.64.2:5810`. An explicit server overrides the team address. |
+| `-path` | Set the recording directory. Running the binary by hand defaults to `./recordings`. |
+| `-mode` | Use `auto` for normal recording, `force` to record without the match trigger or `off` to stop. |
+| `-http` | Listen on `:5805` by default. Use `off` to disable the recorder API, including pit downloads. |
+| `-version` | Print the build version and exit. |
+
+## How do I know it's recording?
+
+In `auto` we look at [the control word WPILib publishes](docs/WPILIB_INPUT_PROFILE.md). The default trigger, `fms-attached-or-enabled`, lets us record a match while we're connected to the field and still get footage when we enable the robot in the shop. You can narrow that down to `fms-attached` or `enabled` in the JSON.
+
+When the trigger goes away we keep recording for 20 seconds by default. Disabling and enabling again during that time keeps us in the same session. Losing NetworkTables is a different case. With `continue-existing`, cameras we were already recording can keep going as long as their streams are reachable.
+
+Look at the `service` object in `/api/status` or read the JSON string under `/Bromeliad/<instance_name>/Status` in NetworkTables. The example config uses `robot-coprocessor` for the instance name.
+
+- `desired_recording` tells you whether the recorder is trying to record. If it's false, check `mode`, `control` and `desired_reason`.
+- `recording` means at least one camera has shown progress. If we have two cameras, we still need to check both entries in `cameras`. Look for recent progress and increasing byte counts.
+- Check `disk` if the session is blocked. Use `session_state`, `current_session_id` and `metadata` to find the right match.
+
+### Finding a match on the drive
+
+A session with one camera looks roughly like this.
+
+```text
+recordings/
+  .bromeliad-root.json
+  .lock
+  sessions/
+    20260314_153207_a1b2c3d4/
+      session.json
+      .inprogress
+      events/
+      cameras/
+        Front_Left_7d2f9a10/
+          0001/
+            000001.mkv
+            000001.segment.json
+            ffmpeg.0001.log
+```
+
+`session.json` summarizes the match. The suffix on the camera folder comes from the full topic name so `Front Left` and `Front_Left` get separate folders. Each recording attempt gets a directory, and FFmpeg splits the video about every five minutes without reopening the stream. Look at the matching `.segment.json` and FFmpeg log if a clip looks odd.
+
+A clean finish removes `.inprogress`. If we lose power, that marker and a `.partial.mkv` may still be there. Keep the original and check what actually plays. The [hardware and media guide](docs/HARDWARE_AND_MEDIA.md) goes through storage estimates, power loss and converting a copy to MP4.
 
 ## Getting the video back
 
@@ -104,40 +102,6 @@ One easy thing to mix up is the two `mode` fields in `GET /api/status`. The oute
 | `POST /api/mode` | Changes the recording mode. The JSON body for returning to the normal trigger is `{"mode":"auto"}`. |
 
 Downloads leave the originals on the robot. Active sessions and their logs are protected from cleanup. For a batch cleanup request, check both `deleted` and `failed` in the response before assuming every item was removed.
-
-## When It Records
-
-In `auto` mode, recording follows the Driver Station control word (`/FMSInfo/FMSControlData`) according to the configured trigger:
-
-- **`fms-attached-or-enabled`** (default): Records whenever FMS is attached (the match window) OR whenever the robot is enabled (practice field or shop testing).
-- **`fms-attached`**: Records only when connected to the official FMS field.
-- **`enabled`**: Records only while the robot is actively enabled.
-
-When the trigger clears, recording continues for a **20-second linger window** so that disabled gaps between autonomous and teleoperated periods do not split matches across separate files. Duplicate false signals do not extend the linger deadline.
-
-If NetworkTables drops mid-match, capture continues on already-recording cameras (`continue-existing` policy) rather than cutting the file.
-
-## Status on NetworkTables
-
-Bromeliad publishes a point-in-time diagnostic snapshot as Schema 2 JSON under:
-
-```text
-/Bromeliad/<instance_name>/Status
-```
-
-Fields include:
-- `recording`: `true` only if at least one camera is actively writing progressing frames.
-- `session_state`: `idle`, `opening`, `active`, `closing`, `blocked`, or `closed`.
-- `current_session_id`: Unique identifier of the current recording folder.
-- `active_cameras`: Count of currently supervised camera streams.
-- `disk`: Mount status, available bytes, total bytes, and reserve sufficiency.
-- `cameras`: Per-camera state, health, selected URL, attempt ID, total segments, and bytes.
-- `metadata`: Event name, match number, replay number, match type, station, and alliance.
-
-## Supporting Documentation
-
-- [Hardware and Media Decision Guide](docs/HARDWARE_AND_MEDIA.md): Recommendations for Orange Pi 5 and RUBIK Pi 3, stream copy vs. transcoding, power, thermals, and storage sizing.
-- [WPILib Application Input Profile](docs/WPILIB_INPUT_PROFILE.md): Verified topic schemas, control word bitmasks, and CameraServer stream formats for released WPILib 2026.
 
 ## Building from source
 
