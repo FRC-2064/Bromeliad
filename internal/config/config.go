@@ -33,6 +33,37 @@ type Config struct {
 	Storage       StorageConfig       `json:"storage"`
 	Observability ObservabilityConfig `json:"observability"`
 	Resources     ResourcesConfig     `json:"resources"`
+	HTTP          HTTPConfig          `json:"http"`
+}
+
+// HTTPConfig configures the embedded web UI and REST API server.
+type HTTPConfig struct {
+	Enabled         *bool    `json:"enabled,omitempty"`
+	ListenAddr      string   `json:"listen_addr"`
+	RoboRIOHost     string   `json:"roborio_host,omitempty"`
+	RoboRIOPort     int      `json:"roborio_port,omitempty"`
+	RoboRIOUser     string   `json:"roborio_user,omitempty"`
+	RoboRIOPassword string   `json:"roborio_password,omitempty"`
+	RoboRIOLogPaths []string `json:"roborio_log_paths,omitempty"`
+}
+
+// IsEnabled reports whether the HTTP server should run (defaults to true).
+func (h HTTPConfig) IsEnabled() bool {
+	if h.Enabled == nil {
+		return true
+	}
+	return *h.Enabled
+}
+
+// DefaultRoboRIOLogPaths returns the standard FRC roboRIO log directories scanned over SFTP.
+func DefaultRoboRIOLogPaths() []string {
+	return []string{
+		"/u/logs",
+		"/u",
+		"/home/lvuser/logs",
+		"/home/lvuser",
+		"/var/local/natinst/log",
+	}
 }
 
 type InstanceConfig struct {
@@ -477,6 +508,27 @@ func NormalizeConfig(c Config) (Config, error) {
 	}
 	if c.Resources.MaxCameraNameBytes <= 0 {
 		c.Resources.MaxCameraNameBytes = 1024
+	}
+
+	// HTTP / Web UI
+	if c.HTTP.ListenAddr == "" {
+		c.HTTP.ListenAddr = ":5805"
+	}
+	if c.HTTP.RoboRIOPort <= 0 || c.HTTP.RoboRIOPort > 65535 {
+		if c.HTTP.RoboRIOPort == 0 {
+			c.HTTP.RoboRIOPort = 22
+		} else {
+			return c, fmt.Errorf("%w: roborio_port %d out of valid range (1-65535)", ErrInvalidConfig, c.HTTP.RoboRIOPort)
+		}
+	}
+	if c.HTTP.RoboRIOUser == "" {
+		c.HTTP.RoboRIOUser = "lvuser"
+	}
+	if c.HTTP.RoboRIOHost == "" && c.NT.ServerAddress != "" {
+		c.HTTP.RoboRIOHost = c.NT.ServerAddress
+	}
+	if len(c.HTTP.RoboRIOLogPaths) == 0 {
+		c.HTTP.RoboRIOLogPaths = DefaultRoboRIOLogPaths()
 	}
 
 	return c, nil

@@ -155,3 +155,135 @@ func TestStoreScanInterrupted(t *testing.T) {
 		t.Errorf("expected ValidSchema true")
 	}
 }
+
+func TestStoreIndexResolveAndDelete(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := NewStore(config.StorageConfig{
+		RecordingRoot: tmpDir,
+		ReserveBytes:  1024,
+	}, "test-coproc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	started := time.Date(2026, 3, 14, 15, 30, 0, 0, time.UTC)
+	ended := started.Add(145 * time.Second)
+	sessID := "20260314_153000_abcd1234"
+	if err := store.InitSession(sessID, model.SessionManifest{
+		SchemaVersion: model.SchemaVersionManifest,
+		SessionID:     sessID,
+		Mode:          model.ModeAuto,
+		StartedAt:     started,
+		Metadata: model.MatchMetadata{
+			EventName:     "2026cthar",
+			MatchNumber:   14,
+			MatchType:     model.MatchTypeQualification,
+			StationNumber: 2,
+			IsRedAlliance: true,
+			AllianceValid: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	attDir, err := store.InitCameraAttempt(sessID, "Front_Left_1234", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, "000001.partial.mkv"), []byte("video-data-123456"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, "ffmpeg.0001.log"), []byte("ffmpeg stderr line\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitSegment(sessID, "Front_Left_1234", 1, 1, model.SegmentSidecar{
+		SchemaVersion:     model.SchemaVersionManifest,
+		SessionID:         sessID,
+		CameraID:          "/CameraPublisher/Front Left/streams",
+		DisplayName:       "/CameraPublisher/Front Left/streams",
+		Sequence:          1,
+		RelativeMediaFile: "000001.mkv",
+		Bytes:             17,
+		Frames:            300,
+		LocalStartTime:    started,
+		LocalEndTime:      ended,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finalize with partial manifest (like service.go used to do) — must preserve StartedAt, Mode, and compute totals!
+	if err := store.FinalizeSession(sessID, model.SessionManifest{
+		SessionID:  sessID,
+		EndedAt:    &ended,
+		StopReason: "linger expired",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, err := store.ListSessions("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(sessions))
+	}
+	s := sessions[0]
+	if s.MatchLabel != "Qualification_14" {
+		t.Errorf("MatchLabel = %q, want Qualification_14", s.MatchLabel)
+	}
+	if s.CameraCount != 1 || s.TotalSegments != 1 || s.TotalBytes != 17 {
+		t.Errorf("unexpected totals: cams=%d segs=%d bytes=%d", s.CameraCount, s.TotalSegments, s.TotalBytes)
+	}
+	if s.DurationSeconds < 140 {
+		t.Errorf("DurationSeconds = %v, want ~145", s.DurationSeconds)
+	}
+	if !s.Finalized || s.Interrupted {
+		t.Errorf("expected finalized=true interrupted=false, got %v/%v", s.Finalized, s.Interrupted)
+	}
+
+	// Path traversal protection
+	if _, err := store.ResolveSessionFile(sessID, "../../etc/passwd"); err == nil {
+		t.Error("expected path traversal rejection for ../../etc/passwd")
+	}
+	if _, err := store.ResolveSessionFile("../bad", "session.json"); err == nil {
+		t.Error("expected rejection for bad sessionID")
+	}
+	okPath, err := store.ResolveSessionFile(sessID, "cameras/Front_Left_1234/0001/000001.mkv")
+	if err != nil {
+		t.Fatalf("expected valid path to resolve, got %v", err)
+	}
+	if _, err := os.Stat(okPath); err != nil {
+		t.Fatalf("resolved file missing: %v", err)
+	}
+
+	// ListAllLogs should include ffmpeg.0001.log and session.json
+	logs, err := store.ListAllLogs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) < 2 {
+		t.Fatalf("expected at least 2 logs (session.json + ffmpeg log), got %d", len(logs))
+	}
+
+	// Cannot delete active session
+	if err := store.DeleteSession(sessID, sessID); err != ErrSessionActive {
+		t.Errorf("expected ErrSessionActive, got %v", err)
+	}
+	// Can delete finalized session log
+	if err := store.DeleteSessionLog(sessID, "cameras/Front_Left_1234/0001/ffmpeg.0001.log", ""); err != nil {
+		t.Fatalf("DeleteSessionLog failed: %v", err)
+	}
+	// Cannot delete video file via DeleteSessionLog
+	if err := store.DeleteSessionLog(sessID, "cameras/Front_Left_1234/0001/000001.mkv", ""); err == nil {
+		t.Error("expected DeleteSessionLog to reject .mkv file")
+	}
+	// Can delete non-active session
+	if err := store.DeleteSession(sessID, ""); err != nil {
+		t.Fatalf("DeleteSession failed: %v", err)
+	}
+	sessionsAfter, _ := store.ListSessions("")
+	if len(sessionsAfter) != 0 {
+		t.Fatalf("expected 0 sessions after delete, got %d", len(sessionsAfter))
+	}
+}

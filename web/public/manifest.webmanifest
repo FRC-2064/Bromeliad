@@ -1,0 +1,18 @@
+{
+  "name": "Bromeliad · FRC 2064 Pit & Scouting",
+  "short_name": "2064 Pit",
+  "description": "Offline-first FRC Team 2064 match scouting, stand-to-pit fix logger, and pit dashboard.",
+  "start_url": "/scout",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#131314",
+  "theme_color": "#131314",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

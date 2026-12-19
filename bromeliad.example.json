@@ -60,5 +60,19 @@
     "max_journal_bytes": 8388608,
     "max_url_bytes": 2048,
     "max_camera_name_bytes": 1024
+  },
+  "http": {
+    "enabled": true,
+    "listen_addr": ":5805",
+    "roborio_host": "10.20.64.2",
+    "roborio_port": 22,
+    "roborio_user": "lvuser",
+    "roborio_log_paths": [
+      "/u/logs",
+      "/u",
+      "/home/lvuser/logs",
+      "/home/lvuser",
+      "/var/local/natinst/log"
+    ]
   }
 }
