@@ -194,3 +194,17 @@ func TestLoadFromJSONStrict(t *testing.T) {
 		t.Error("expected error for unknown field in JSON, got nil")
 	}
 }
+
+func TestLegacyRecorderHTTPConfig(t *testing.T) {
+	cfg, err := LoadFromJSON(strings.NewReader(`{"http":{
+		"enabled":false, "listen_addr":":5100", "roborio_host":"10.20.64.2",
+		"roborio_port":22, "roborio_user":"lvuser", "roborio_password":"old",
+		"roborio_log_paths":["/u/logs"]
+	}}`))
+	if err != nil || cfg.HTTP.IsEnabled() || cfg.HTTP.ListenAddr != ":5100" {
+		t.Fatalf("legacy config: %+v (%v)", cfg.HTTP, err)
+	}
+	if _, err := LoadFromJSON(strings.NewReader(`{"http":{"listen_adrr":":5100"}}`)); err == nil {
+		t.Fatal("unknown HTTP settings should still be rejected")
+	}
+}

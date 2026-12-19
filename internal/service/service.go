@@ -319,13 +319,9 @@ func (s *Service) SubscribeStatus() (<-chan model.ServiceStatus, func()) {
 func (s *Service) broadcastStatus(st model.ServiceStatus) {
 	s.statusSubMu.Lock()
 	s.lastStatus = st
-	subs := make([]chan model.ServiceStatus, 0, len(s.statusSubs))
+	// Keep nonblocking sends synchronized with subscriber cancellation and close.
+	defer s.statusSubMu.Unlock()
 	for _, ch := range s.statusSubs {
-		subs = append(subs, ch)
-	}
-	s.statusSubMu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- st:
 		default:

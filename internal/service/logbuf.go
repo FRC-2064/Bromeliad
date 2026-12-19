@@ -51,13 +51,9 @@ func (b *LogRingBuffer) Append(e LogEntry) {
 	} else {
 		b.entries = append(b.entries, e)
 	}
-	subs := make([]chan LogEntry, 0, len(b.subs))
+	// Keep nonblocking sends synchronized with subscriber cancellation and close.
+	defer b.mu.Unlock()
 	for _, ch := range b.subs {
-		subs = append(subs, ch)
-	}
-	b.mu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- e:
 		default:

@@ -1,7 +1,7 @@
 // Bromeliad is a dedicated Linux recording appliance for FRC robot coprocessors.
 // It watches NetworkTables for robot/FMS state and CameraServer announcements,
 // streams video directly from camera servers to local storage via FFmpeg, and
-// provides a web UI + Pit PC collector for transferring footage and robot logs.
+// serves recordings to Kapok over HTTP.
 package main
 
 import (
@@ -17,30 +17,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FRC-2064/Bromeliad/internal/api"
 	"github.com/FRC-2064/Bromeliad/internal/config"
 	"github.com/FRC-2064/Bromeliad/internal/model"
 	"github.com/FRC-2064/Bromeliad/internal/service"
-	"github.com/FRC-2064/Bromeliad/internal/webui"
 )
 
 // Version is stamped at build time via -ldflags "-X main.Version=...".
 var Version = "v2.0.0-rewrite"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "presenter" {
-		if err := runPresenter(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "bromeliad presenter: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "pit" {
-		if err := runPit(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "bromeliad pit: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "bromeliad: %v\n", err)
 		os.Exit(1)
@@ -56,7 +42,7 @@ func run() error {
 	port := fs.Int("port", 0, "NetworkTables server port override")
 	recPath := fs.String("path", "", "storage recording root directory")
 	modeStr := fs.String("mode", "", "recording mode override: auto, force, off")
-	httpAddr := fs.String("http", "", "HTTP web UI/API listen address override (e.g. :5805, or 'off' to disable)")
+	httpAddr := fs.String("http", "", "HTTP recorder API listen address override (e.g. :5805, or 'off' to disable)")
 	checkMode := fs.Bool("check", false, "validate configuration and system dependencies, then exit")
 	showVersion := fs.Bool("version", false, "print version information and exit")
 
@@ -65,6 +51,10 @@ func run() error {
 			return nil
 		}
 		return err
+	}
+
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q: Bromeliad only runs the recorder", fs.Arg(0))
 	}
 
 	if *showVersion {
@@ -95,11 +85,9 @@ func run() error {
 			return err
 		}
 		cfg.NT.ServerAddress = addr
-		cfg.HTTP.RoboRIOHost = addr
 	}
 	if *serverAddr != "" {
 		cfg.NT.ServerAddress = *serverAddr
-		cfg.HTTP.RoboRIOHost = *serverAddr
 	}
 	if *port > 0 {
 		cfg.NT.Port = *port
@@ -141,7 +129,7 @@ func run() error {
 		return nil
 	}
 
-	// 4. Initialize logger (teed to in-memory ring buffer for live web UI diagnostics)
+	// 4. Initialize logger (teed to in-memory ring buffer for live API diagnostics)
 	logBuf := service.NewLogRingBuffer(500)
 	textHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: cfg.Observability.LogLevel,
@@ -171,17 +159,16 @@ func run() error {
 		return fmt.Errorf("failed to start service: %w", err)
 	}
 
-	// 6. Start embedded HTTP UI & API server (coprocessor mode)
+	// 6. Start recorder API
 	var httpSrv *http.Server
 	if cfg.HTTP.IsEnabled() {
-		uiSrv := webui.NewCoprocessorServer(svc, logBuf, nil, Version)
 		httpSrv = &http.Server{
 			Addr:              cfg.HTTP.ListenAddr,
-			Handler:           uiSrv.Handler(),
+			Handler:           api.NewHandler(svc, logBuf, Version),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
-			slog.Info("web UI listening", "addr", cfg.HTTP.ListenAddr)
+			slog.Info("recorder API listening", "addr", cfg.HTTP.ListenAddr)
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				slog.Error("http server error", "err", err)
 			}

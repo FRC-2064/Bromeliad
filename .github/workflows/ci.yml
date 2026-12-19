@@ -14,28 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build & check web UI
-        working-directory: web
-        run: |
-          npm ci
-          npm run check
-          npm run build
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      # The recorder and recovery tests drive real ffmpeg processes against a
-      # fake MJPEG camera, which is the only way to know the command line
-      # actually produces a playable file.
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
@@ -54,8 +37,10 @@ jobs:
       - name: Test
         run: go test -race -timeout 5m ./...
 
-      - name: Build for coprocessor and Pit PC targets
+      - name: Build Linux coprocessor binaries
+        env:
+          CGO_ENABLED: "0"
         run: |
-          GOOS=linux GOARCH=arm64 go build ./...
-          GOOS=windows GOARCH=amd64 go build ./...
-          GOOS=darwin GOARCH=arm64 go build ./...
+          for arch in arm64 amd64; do
+            GOOS=linux GOARCH="$arch" go build -trimpath -o "bromeliad-linux-${arch}" .
+          done

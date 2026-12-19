@@ -7,12 +7,6 @@
 *.exe
 checksums.txt
 
-# Frontend dependencies and built bundle (rebuilt via `make web`)
-web/node_modules/
-web/dist-pwa/
-internal/webui/dist/*
-!internal/webui/dist/.gitkeep
-
 # Local development against a go-nt4 checkout next to this repo. CI and release
 # builds resolve the tagged version from go.mod instead.
 go.work

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,15 +37,10 @@ type Config struct {
 	HTTP          HTTPConfig          `json:"http"`
 }
 
-// HTTPConfig configures the embedded web UI and REST API server.
+// HTTPConfig configures the recorder API.
 type HTTPConfig struct {
-	Enabled         *bool    `json:"enabled,omitempty"`
-	ListenAddr      string   `json:"listen_addr"`
-	RoboRIOHost     string   `json:"roborio_host,omitempty"`
-	RoboRIOPort     int      `json:"roborio_port,omitempty"`
-	RoboRIOUser     string   `json:"roborio_user,omitempty"`
-	RoboRIOPassword string   `json:"roborio_password,omitempty"`
-	RoboRIOLogPaths []string `json:"roborio_log_paths,omitempty"`
+	Enabled    *bool  `json:"enabled,omitempty"`
+	ListenAddr string `json:"listen_addr"`
 }
 
 // IsEnabled reports whether the HTTP server should run (defaults to true).
@@ -55,15 +51,25 @@ func (h HTTPConfig) IsEnabled() bool {
 	return *h.Enabled
 }
 
-// DefaultRoboRIOLogPaths returns the standard FRC roboRIO log directories scanned over SFTP.
-func DefaultRoboRIOLogPaths() []string {
-	return []string{
-		"/u/logs",
-		"/u",
-		"/home/lvuser/logs",
-		"/home/lvuser",
-		"/var/local/natinst/log",
+// UnmarshalJSON accepts legacy robot configs without retaining the old
+// collector credentials. Other unknown fields still indicate a typo.
+func (h *HTTPConfig) UnmarshalJSON(b []byte) error {
+	type settings HTTPConfig
+	var input struct {
+		settings
+		Host     string   `json:"roborio_host"`
+		Port     int      `json:"roborio_port"`
+		User     string   `json:"roborio_user"`
+		Password string   `json:"roborio_password"`
+		LogPaths []string `json:"roborio_log_paths"`
 	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		return err
+	}
+	*h = HTTPConfig(input.settings)
+	return nil
 }
 
 type InstanceConfig struct {
@@ -510,25 +516,8 @@ func NormalizeConfig(c Config) (Config, error) {
 		c.Resources.MaxCameraNameBytes = 1024
 	}
 
-	// HTTP / Web UI
 	if c.HTTP.ListenAddr == "" {
 		c.HTTP.ListenAddr = ":5805"
-	}
-	if c.HTTP.RoboRIOPort <= 0 || c.HTTP.RoboRIOPort > 65535 {
-		if c.HTTP.RoboRIOPort == 0 {
-			c.HTTP.RoboRIOPort = 22
-		} else {
-			return c, fmt.Errorf("%w: roborio_port %d out of valid range (1-65535)", ErrInvalidConfig, c.HTTP.RoboRIOPort)
-		}
-	}
-	if c.HTTP.RoboRIOUser == "" {
-		c.HTTP.RoboRIOUser = "lvuser"
-	}
-	if c.HTTP.RoboRIOHost == "" && c.NT.ServerAddress != "" {
-		c.HTTP.RoboRIOHost = c.NT.ServerAddress
-	}
-	if len(c.HTTP.RoboRIOLogPaths) == 0 {
-		c.HTTP.RoboRIOLogPaths = DefaultRoboRIOLogPaths()
 	}
 
 	return c, nil

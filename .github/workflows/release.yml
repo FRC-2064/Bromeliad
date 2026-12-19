@@ -14,20 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build web UI
-        working-directory: web
-        run: |
-          npm ci
-          npm run check
-          npm run build
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -50,15 +36,7 @@ jobs:
               -ldflags "-s -w -X main.Version=${version}" \
               -o "bromeliad-linux-${arch}" .
           done
-          GOOS=windows GOARCH=amd64 go build \
-            -trimpath \
-            -ldflags "-s -w -X main.Version=${version}" \
-            -o "bromeliad-windows-amd64.exe" .
-          GOOS=darwin GOARCH=arm64 go build \
-            -trimpath \
-            -ldflags "-s -w -X main.Version=${version}" \
-            -o "bromeliad-darwin-arm64" .
-          sha256sum bromeliad-linux-* bromeliad-windows-* bromeliad-darwin-* install.sh > checksums.txt
+          sha256sum bromeliad-linux-arm64 bromeliad-linux-amd64 install.sh > checksums.txt
 
       - name: Release and upload assets
         uses: softprops/action-gh-release@v2
@@ -66,8 +44,6 @@ jobs:
           files: |
             bromeliad-linux-arm64
             bromeliad-linux-amd64
-            bromeliad-windows-amd64.exe
-            bromeliad-darwin-arm64
             install.sh
             checksums.txt
           draft: false
