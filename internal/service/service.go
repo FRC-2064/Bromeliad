@@ -93,10 +93,7 @@ func NewService(cfg config.Config, clk clock.Clock) (*Service, error) {
 					// Local disconnect invalidation: keep existing endpoints unverified
 					return
 				}
-				set, changed := svc.registry.UpdateStreams(camID, rawStreams)
-				if changed {
-					svc.applyEffects(svc.reducer.HandleCameraDiscovery(set))
-				}
+				svc.handleCameraStreams(camID, rawStreams)
 			})
 		},
 		func(status nt4.Status) {
@@ -110,13 +107,14 @@ func NewService(cfg config.Config, clk clock.Clock) (*Service, error) {
 	}
 	svc.adapter = adapter
 
-	// Add any statically configured cameras
-	for _, sc := range norm.Cameras.StaticSources {
-		set, _ := svc.registry.UpdateStreams(sc.ID, []string{sc.URL})
-		svc.reducer.HandleCameraDiscovery(set)
-	}
-
 	return svc, nil
+}
+
+func (s *Service) handleCameraStreams(camID model.CameraID, rawStreams []string) {
+	set, changed := s.registry.UpdateStreams(camID, rawStreams)
+	if changed {
+		s.applyEffects(s.reducer.HandleCameraDiscovery(set))
+	}
 }
 
 func (s *Service) submit(f func()) {
@@ -136,6 +134,11 @@ func (s *Service) Start() error {
 	// Start NT adapter
 	if err := s.adapter.Start(); err != nil {
 		return fmt.Errorf("failed to start NT adapter: %w", err)
+	}
+
+	// Register statically configured cameras using the same path as dynamic discovery
+	for _, sc := range s.cfg.Cameras.StaticSources {
+		s.handleCameraStreams(sc.ID, []string{sc.URL})
 	}
 
 	s.wg.Add(1)
