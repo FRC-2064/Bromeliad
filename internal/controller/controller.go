@@ -135,6 +135,9 @@ func (r *Reducer) HandleCameraDiscovery(set model.CameraCandidateSet) []Effect {
 		r.cameras[set.CameraID] = cam
 	} else {
 		cam.candidateSet = set
+		if set.Valid && cam.state == model.CameraUnavailable {
+			cam.state = model.CameraIdle
+		}
 	}
 	return r.reconcile("camera discovery")
 }
@@ -146,7 +149,6 @@ func (r *Reducer) HandleCameraRemoval(id model.CameraID) []Effect {
 		return nil
 	}
 	cam.candidateSet.Valid = false
-	cam.state = model.CameraUnavailable
 	return r.reconcile("camera removal")
 }
 
@@ -159,6 +161,15 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 	// Generation fencing: ignore late reports from superseded generations
 	if rep.Generation != cam.generation {
 		return nil
+	}
+
+	// Reports already queued when we stopped must not revive the worker.
+	// Still account for its final segment and exit.
+	if cam.state == model.CameraStopping || cam.state == model.CameraUnavailable {
+		switch rep.Kind {
+		case model.WorkerStarted, model.WorkerFirstPacket, model.WorkerProgress:
+			return nil
+		}
 	}
 
 	now := r.clk.Now()
@@ -188,7 +199,7 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 			cam.lastError = rep.Error.Error()
 			r.errorCount++
 		}
-		if r.desiredRecording && cam.candidateSet.Valid {
+		if cam.state != model.CameraStopping && r.desiredRecording && cam.candidateSet.Valid {
 			cam.state = model.CameraBackoff
 		} else {
 			cam.state = model.CameraIdle
@@ -403,10 +414,16 @@ func (r *Reducer) reconcileCameras() []Effect {
 		}
 
 		if shouldRecord {
-			if cam.state == model.CameraIdle || cam.state == model.CameraBackoff {
-				cam.generation = r.generation
+			switch cam.state {
+			case model.CameraIdle, model.CameraStopping, model.CameraBackoff:
+				// Rediscovery can precede the old worker's exit. Fence its
+				// reports even when restarting within the same session.
+				if cam.state != model.CameraBackoff {
+					cam.generation = max(r.generation, cam.generation+1)
+				}
 				cam.attemptID++
 				cam.state = model.CameraStarting
+				cam.health = model.CapturePendingFirstPacket
 				effects = append(effects, Effect{
 					Kind: EffectApplyCameraDesired,
 					DesiredState: model.DesiredState{
@@ -421,7 +438,8 @@ func (r *Reducer) reconcileCameras() []Effect {
 				})
 			}
 		} else {
-			if cam.state == model.CameraStarting || cam.state == model.CameraRecording || cam.state == model.CameraBackoff {
+			switch cam.state {
+			case model.CameraStarting, model.CameraRecording, model.CameraBackoff:
 				cam.state = model.CameraStopping
 				effects = append(effects, Effect{
 					Kind: EffectApplyCameraDesired,
@@ -432,6 +450,10 @@ func (r *Reducer) reconcileCameras() []Effect {
 						Record:     false,
 					},
 				})
+			case model.CameraIdle:
+				if !cam.candidateSet.Valid {
+					cam.state = model.CameraUnavailable
+				}
 			}
 		}
 	}
