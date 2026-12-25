@@ -36,6 +36,12 @@ func TestBuildFFmpegArgs(t *testing.T) {
 	if !strings.Contains(argsStr, "-segment_time 300") {
 		t.Errorf("args missing -segment_time 300: %s", argsStr)
 	}
+	if !strings.Contains(argsStr, "-segment_start_number 1") {
+		t.Errorf("args missing -segment_start_number 1: %s", argsStr)
+	}
+	if strings.Index(argsStr, "-segment_start_number 1") < strings.Index(argsStr, "-f segment") {
+		t.Errorf("-segment_start_number must follow -f segment: %s", argsStr)
+	}
 	// Output pattern must be %06d.partial.mkv
 	if !strings.Contains(argsStr, "%06d.partial.mkv") {
 		t.Errorf("args missing output pattern: %s", argsStr)

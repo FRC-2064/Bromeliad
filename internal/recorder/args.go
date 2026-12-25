@@ -8,6 +8,8 @@ import (
 	"github.com/FRC-2064/Bromeliad/internal/config"
 )
 
+const firstSegmentSequence uint64 = 1
+
 // BuildFFmpegArgs generates exact command line arguments for http-mjpeg-copy-matroska.
 func BuildFFmpegArgs(inputURL string, outputDir string, segmentDuration time.Duration, cfg config.MediaConfig) []string {
 	segSecs := int(segmentDuration.Seconds())
@@ -28,6 +30,7 @@ func BuildFFmpegArgs(inputURL string, outputDir string, segmentDuration time.Dur
 		"-an",
 		"-f", "segment",
 		"-segment_time", fmt.Sprintf("%d", segSecs),
+		"-segment_start_number", fmt.Sprintf("%d", firstSegmentSequence),
 		"-reset_timestamps", "1",
 		"-strftime", "0",
 		outputPattern,

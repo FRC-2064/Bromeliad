@@ -221,7 +221,56 @@ func (s *Supervisor) spawnAttempt(
 		defer pollTicker.Stop()
 
 		var firstPacketSeen bool
-		var currentSeq uint64 = 1
+		currentSeq := firstSegmentSequence
+
+		commitRotated := func() {
+			for {
+				nextPartial := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq+1))
+				if _, err := os.Stat(nextPartial); err != nil {
+					break
+				}
+				// Finalize currentSeq segment!
+				partialFile := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq))
+				var segBytes int64
+				if fi, err := os.Stat(partialFile); err == nil {
+					segBytes = fi.Size()
+				}
+				now := s.clk.Now()
+				sidecar := model.SegmentSidecar{
+					SchemaVersion:     model.SchemaVersionManifest,
+					SessionID:         d.SessionID,
+					CameraID:          s.cameraID,
+					DisplayName:       string(s.cameraID),
+					AttemptID:         attemptID,
+					Generation:        d.Generation,
+					Sequence:          currentSeq,
+					Profile:           d.Profile,
+					SourceEndpoint:    d.SelectedURL,
+					RelativeMediaFile: fmt.Sprintf("%06d.mkv", currentSeq),
+					LocalStartTime:    now.Add(-s.cfg.SegmentTargetDuration),
+					LocalEndTime:      now,
+					Bytes:             segBytes,
+					ClosedEvidence:    "next segment appeared",
+				}
+				_ = s.store.CommitSegment(d.SessionID, s.safeDirName, attemptID, currentSeq, sidecar)
+				s.report(model.WorkerReport{
+					Kind:       model.WorkerSegmentClosed,
+					Generation: d.Generation,
+					SessionID:  d.SessionID,
+					CameraID:   s.cameraID,
+					AttemptID:  attemptID,
+					At:         now,
+					Segment: &model.SegmentReport{
+						Sequence:       currentSeq,
+						RelativePath:   fmt.Sprintf("%06d.mkv", currentSeq),
+						Bytes:          segBytes,
+						Duration:       s.cfg.SegmentTargetDuration,
+						ClosedEvidence: "next segment appeared",
+					},
+				})
+				currentSeq++
+			}
+		}
 
 		exitChan := make(chan error, 1)
 		go func() {
@@ -259,41 +308,7 @@ func (s *Supervisor) spawnAttempt(
 				}
 
 				// Check if next partial exists (meaning currentSeq finished rotating)
-				nextPartial := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq+1))
-				if _, err := os.Stat(nextPartial); err == nil {
-					// Finalize currentSeq segment!
-					sidecar := model.SegmentSidecar{
-						SchemaVersion:     model.SchemaVersionManifest,
-						SessionID:         d.SessionID,
-						CameraID:          s.cameraID,
-						DisplayName:       string(s.cameraID),
-						AttemptID:         attemptID,
-						Generation:        d.Generation,
-						Sequence:          currentSeq,
-						Profile:           d.Profile,
-						SourceEndpoint:    d.SelectedURL,
-						RelativeMediaFile: fmt.Sprintf("%06d.mkv", currentSeq),
-						LocalStartTime:    s.clk.Now().Add(-s.cfg.SegmentTargetDuration),
-						LocalEndTime:      s.clk.Now(),
-						ClosedEvidence:    "next segment appeared",
-					}
-					_ = s.store.CommitSegment(d.SessionID, s.safeDirName, attemptID, currentSeq, sidecar)
-					s.report(model.WorkerReport{
-						Kind:       model.WorkerSegmentClosed,
-						Generation: d.Generation,
-						SessionID:  d.SessionID,
-						CameraID:   s.cameraID,
-						AttemptID:  attemptID,
-						At:         s.clk.Now(),
-						Segment: &model.SegmentReport{
-							Sequence:       currentSeq,
-							RelativePath:   fmt.Sprintf("%06d.mkv", currentSeq),
-							Duration:       s.cfg.SegmentTargetDuration,
-							ClosedEvidence: "next segment appeared",
-						},
-					})
-					currentSeq++
-				}
+				commitRotated()
 			case waitErr := <-exitChan:
 				exitCode := 0
 				if waitErr != nil {
@@ -304,9 +319,30 @@ func (s *Supervisor) spawnAttempt(
 					}
 				}
 
+				// If FFmpeg wrote data and exited before the first poll tick, report first packet.
+				if !firstPacketSeen {
+					partialFile := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq))
+					if fi, err := os.Stat(partialFile); err == nil && fi.Size() > 0 {
+						firstPacketSeen = true
+						s.report(model.WorkerReport{
+							Kind:          model.WorkerFirstPacket,
+							Generation:    d.Generation,
+							SessionID:     d.SessionID,
+							CameraID:      s.cameraID,
+							AttemptID:     attemptID,
+							At:            s.clk.Now(),
+							ProgressBytes: fi.Size(),
+						})
+					}
+				}
+
+				// Finalize any segments that rotated after the last poll tick.
+				commitRotated()
+
 				// If partial file exists on exit, commit it as final segment
 				partialFile := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq))
 				if fi, err := os.Stat(partialFile); err == nil && fi.Size() > 0 {
+					now := s.clk.Now()
 					sidecar := model.SegmentSidecar{
 						SchemaVersion:     model.SchemaVersionManifest,
 						SessionID:         d.SessionID,
@@ -318,8 +354,8 @@ func (s *Supervisor) spawnAttempt(
 						Profile:           d.Profile,
 						SourceEndpoint:    d.SelectedURL,
 						RelativeMediaFile: fmt.Sprintf("%06d.mkv", currentSeq),
-						LocalStartTime:    s.clk.Now(),
-						LocalEndTime:      s.clk.Now(),
+						LocalStartTime:    now,
+						LocalEndTime:      now,
 						Bytes:             fi.Size(),
 						ExitReason:        fmt.Sprintf("exit code %d", exitCode),
 						ClosedEvidence:    "process exited",
@@ -331,7 +367,7 @@ func (s *Supervisor) spawnAttempt(
 						SessionID:  d.SessionID,
 						CameraID:   s.cameraID,
 						AttemptID:  attemptID,
-						At:         s.clk.Now(),
+						At:         now,
 						Segment: &model.SegmentReport{
 							Sequence:       currentSeq,
 							RelativePath:   fmt.Sprintf("%06d.mkv", currentSeq),
