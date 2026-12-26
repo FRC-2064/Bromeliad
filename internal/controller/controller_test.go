@@ -273,3 +273,115 @@ func TestDiskSafetyOverridesForceMode(t *testing.T) {
 		t.Fatalf("expected SessionBlocked, got %v", r.Status().SessionState)
 	}
 }
+
+func cameraRequests(effects []Effect) []model.DesiredState {
+	var requests []model.DesiredState
+	for _, eff := range effects {
+		if eff.Kind == EffectApplyCameraDesired {
+			requests = append(requests, eff.DesiredState)
+		}
+	}
+	return requests
+}
+
+func TestCameraRemovalStopsAndRediscoveryRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exitFirst bool
+	}{
+		{"exit before rediscovery", true},
+		{"exit after rediscovery", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestReducer(t, clock.NewMockClock(time.Unix(0, 0)))
+			const id model.CameraID = "/CameraPublisher/Front/streams"
+			set := model.CameraCandidateSet{
+				CameraID: id, Revision: 1, Valid: true,
+				Selected: model.StreamCandidate{ParsedURL: "http://front.test/old"},
+			}
+			r.HandleCameraDiscovery(set)
+			start := cameraRequests(r.HandleControl(
+				model.ControlKnowledge{State: model.ControlKnownCurrent, Epoch: 1},
+				model.MatchMetadata{ControlValid: true, RawControlData: model.ControlEnabled},
+			))
+			if len(start) != 1 || !start[0].Record || start[0].SelectedURL != set.Selected.ParsedURL {
+				t.Fatalf("expected one initial start, got %+v", start)
+			}
+			worker := model.WorkerReport{CameraID: id, Generation: start[0].Generation, Kind: model.WorkerFirstPacket}
+			r.HandleWorkerReport(worker)
+			if !r.Status().Recording {
+				t.Fatal("expected recording before removal")
+			}
+
+			stop := cameraRequests(r.HandleCameraRemoval(id))
+			if len(stop) != 1 || stop[0].Record || stop[0].CameraID != id || stop[0].Generation != worker.Generation {
+				t.Fatalf("expected one stop for the active worker, got %+v", stop)
+			}
+			if st := r.Status(); st.Recording || !st.DesiredRecording || st.Cameras[id].State != model.CameraStopping {
+				t.Fatalf("expected stopping camera with recording still requested, got %+v", st)
+			}
+			if got := cameraRequests(r.HandleCameraRemoval(id)); len(got) != 0 {
+				t.Fatalf("duplicate removal sent %+v", got)
+			}
+			worker.Kind = model.WorkerProgress
+			if got := cameraRequests(r.HandleWorkerReport(worker)); len(got) != 0 {
+				t.Fatalf("late progress sent %+v", got)
+			}
+
+			worker.Kind = model.WorkerExited
+			if tc.exitFirst {
+				if got := cameraRequests(r.HandleWorkerReport(worker)); len(got) != 0 {
+					t.Fatalf("exit while removed sent %+v", got)
+				}
+				if state := r.Status().Cameras[id].State; state != model.CameraUnavailable {
+					t.Fatalf("expected unavailable after exit, got %v", state)
+				}
+			}
+
+			set.Revision++
+			set.Selected.ParsedURL = "http://front.test/new"
+			restart := cameraRequests(r.HandleCameraDiscovery(set))
+			if len(restart) != 1 || !restart[0].Record || restart[0].CameraID != id ||
+				restart[0].SessionID != start[0].SessionID || restart[0].Generation <= worker.Generation ||
+				restart[0].SelectedURL != set.Selected.ParsedURL || restart[0].EndpointRevision != set.Revision {
+				t.Fatalf("expected one restart on the new endpoint in the same session, got %+v", restart)
+			}
+			if !tc.exitFirst {
+				if got := cameraRequests(r.HandleWorkerReport(worker)); len(got) != 0 {
+					t.Fatalf("late exit sent %+v", got)
+				}
+			}
+			if got := cameraRequests(r.HandleCameraDiscovery(set)); len(got) != 0 {
+				t.Fatalf("duplicate discovery sent %+v", got)
+			}
+			if st := r.Status(); st.Recording || st.Cameras[id].Health != model.CapturePendingFirstPacket {
+				t.Fatalf("expected restart to wait for progress, got %+v", st.Cameras[id])
+			}
+			r.HandleWorkerReport(model.WorkerReport{CameraID: id, Generation: restart[0].Generation, Kind: model.WorkerFirstPacket})
+			if st := r.Status(); !st.Recording || st.Cameras[id].SelectedURL != set.Selected.ParsedURL {
+				t.Fatalf("expected recording on the new endpoint, got %+v", st.Cameras[id])
+			}
+		})
+	}
+}
+
+func TestCameraRemovalWhileIdle(t *testing.T) {
+	r := newTestReducer(t, clock.NewMockClock(time.Unix(0, 0)))
+	set := model.CameraCandidateSet{
+		CameraID: "/CameraPublisher/Front/streams", Valid: true,
+		Selected: model.StreamCandidate{ParsedURL: "http://front.test/stream"},
+	}
+	r.HandleCameraDiscovery(set)
+	if got := cameraRequests(r.HandleCameraRemoval(set.CameraID)); len(got) != 0 {
+		t.Fatalf("removing idle camera sent %+v", got)
+	}
+	if state := r.Status().Cameras[set.CameraID].State; state != model.CameraUnavailable {
+		t.Fatalf("expected unavailable after removal, got %v", state)
+	}
+	if got := cameraRequests(r.HandleCameraDiscovery(set)); len(got) != 0 {
+		t.Fatalf("rediscovering idle camera sent %+v", got)
+	}
+	if state := r.Status().Cameras[set.CameraID].State; state != model.CameraIdle {
+		t.Fatalf("expected idle after rediscovery, got %v", state)
+	}
+}
