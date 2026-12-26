@@ -165,21 +165,20 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 	switch rep.Kind {
 	case model.WorkerStarted:
 		cam.state = model.CameraStarting
-	case model.WorkerFirstPacket:
+	case model.WorkerFirstPacket, model.WorkerProgress:
+		if rep.Kind == model.WorkerProgress && rep.ProgressBytes <= 0 && rep.ProgressFrames <= 0 {
+			return nil
+		}
 		cam.state = model.CameraRecording
 		cam.health = model.CaptureProgressing
 		cam.capturedProgress = true
 		cam.lastProgressAt = now
-	case model.WorkerProgress:
-		cam.state = model.CameraRecording
-		cam.health = model.CaptureProgressing
-		cam.lastProgressAt = now
 		cam.totalBytes += rep.ProgressBytes
 		cam.totalFrames += rep.ProgressFrames
 	case model.WorkerSegmentClosed:
+		// Segment.Bytes includes all the byte deltas already counted above.
 		cam.totalSegments++
 		if rep.Segment != nil {
-			cam.totalBytes += rep.Segment.Bytes
 			cam.totalFrames += rep.Segment.Frames
 		}
 	case model.WorkerExited:
