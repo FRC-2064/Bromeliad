@@ -183,6 +183,7 @@ const (
 	WorkerProgress
 	WorkerSegmentClosed
 	WorkerExited
+	WorkerSegmentFailed
 )
 
 // SegmentReport contains verified completion metadata for a single closed segment.

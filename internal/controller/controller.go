@@ -26,6 +26,7 @@ type Effect struct {
 	SessionID    string
 	MatchMeta    model.MatchMetadata
 	StopReason   string
+	ErrorCount   uint64
 	DesiredState model.DesiredState
 	Status       model.ServiceStatus
 }
@@ -69,6 +70,8 @@ type Reducer struct {
 	desiredReason    string
 	droppedEvents    uint64
 	errorCount       uint64
+	sessionErrors    uint64
+	storageError     string
 }
 
 // NewReducer instantiates a fresh Reducer.
@@ -188,28 +191,46 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 	switch rep.Kind {
 	case model.WorkerStarted:
 		cam.state = model.CameraStarting
+		cam.health = model.CapturePendingFirstPacket
 	case model.WorkerFirstPacket, model.WorkerProgress:
 		if rep.Kind == model.WorkerProgress && rep.ProgressBytes <= 0 && rep.ProgressFrames <= 0 {
 			return nil
 		}
 		cam.state = model.CameraRecording
-		cam.health = model.CaptureProgressing
+		if cam.health != model.CaptureFailed {
+			cam.health = model.CaptureProgressing
+		}
 		cam.capturedProgress = true
 		cam.lastProgressAt = now
 		cam.totalBytes += rep.ProgressBytes
 		cam.totalFrames += rep.ProgressFrames
+	case model.WorkerSegmentFailed:
+		cam.health = model.CaptureFailed
+		if rep.Error != nil {
+			cam.lastError = rep.Error.Error()
+		}
+		r.errorCount++
+		if rep.SessionID == r.sessionID {
+			r.sessionErrors++
+		}
 	case model.WorkerSegmentClosed:
+		if cam.health == model.CaptureFailed && cam.state == model.CameraRecording {
+			cam.health = model.CaptureProgressing
+		}
 		// Segment.Bytes includes all the byte deltas already counted above.
 		cam.totalSegments++
 		if rep.Segment != nil {
 			cam.totalFrames += rep.Segment.Frames
 		}
 	case model.WorkerExited:
-		cam.health = model.CaptureFailed
 		if rep.Error != nil {
-			cam.lastError = rep.Error.Error()
+			// A nonzero FFmpeg exit can follow a failed final commit.
+			if cam.health != model.CaptureFailed || cam.state == model.CameraStarting {
+				cam.lastError = rep.Error.Error()
+			}
 			r.errorCount++
 		}
+		cam.health = model.CaptureFailed
 		if cam.state != model.CameraStopping && r.desiredRecording && cam.candidateSet.Valid {
 			cam.state = model.CameraBackoff
 		} else {
@@ -236,7 +257,7 @@ func (r *Reducer) HandleModeOverride(mode model.Mode) []Effect {
 func (r *Reducer) HandleTick(now time.Time) []Effect {
 	// 1. Evaluate camera health watchdogs
 	for _, cam := range r.cameras {
-		if cam.state == model.CameraRecording {
+		if cam.state == model.CameraRecording && cam.health == model.CaptureProgressing {
 			if !cam.lastProgressAt.IsZero() && now.Sub(cam.lastProgressAt) > r.cfg.Media.WatchdogTimeout {
 				cam.health = model.CaptureStalled
 			}
@@ -254,6 +275,25 @@ func (r *Reducer) HandleShutdown() []Effect {
 	return r.reconcile("shutdown")
 }
 
+// HandleSessionWriteFailure invalidates the optimistic transition. A failed
+// start must not be finalized or leave cameras waiting for a worker exit.
+func (r *Reducer) HandleSessionWriteFailure(err error) {
+	if r.sessionState == model.SessionActive {
+		for _, cam := range r.cameras {
+			if cam.state == model.CameraStarting && cam.generation == r.generation {
+				cam.state = model.CameraIdle
+			}
+		}
+	}
+	r.errorCount++
+	r.storageError = err.Error()
+	r.disk.Writable = false
+	r.desiredRecording = false
+	r.desiredReason = r.storageError
+	r.sessionState = model.SessionBlocked
+	r.sessionID = ""
+}
+
 func (r *Reducer) reconcile(triggerEvent string) []Effect {
 	var effects []Effect
 	now := r.clk.Now()
@@ -262,6 +302,9 @@ func (r *Reducer) reconcile(triggerEvent string) []Effect {
 	if !r.disk.ReserveSufficient || !r.disk.Mounted || !r.disk.Writable {
 		r.desiredRecording = false
 		r.desiredReason = "storage safety stop (reserve or mount failure)"
+		if r.storageError != "" {
+			r.desiredReason = r.storageError
+		}
 		if r.sessionState == model.SessionActive {
 			effects = append(effects, r.stopSession("storage safety stop")...)
 		}
@@ -368,6 +411,8 @@ func (r *Reducer) reconcile(triggerEvent string) []Effect {
 	// 3. Reconcile session state
 	if r.desiredRecording {
 		if r.sessionState == model.SessionIdle {
+			r.sessionErrors = 0
+			r.storageError = ""
 			r.sessionState = model.SessionActive
 			r.sessionStartTime = now
 			r.sessionID = fmt.Sprintf("%s_%s", now.UTC().Format("20060102_150405"), newRandomID(4))
@@ -385,6 +430,10 @@ func (r *Reducer) reconcile(triggerEvent string) []Effect {
 	} else {
 		if r.sessionState == model.SessionActive {
 			effects = append(effects, r.stopSession(r.desiredReason)...)
+		} else if r.storageError != "" {
+			// A free-space check alone cannot confirm that writes work.
+			r.sessionState = model.SessionBlocked
+			r.desiredReason = r.storageError
 		}
 	}
 
@@ -403,6 +452,7 @@ func (r *Reducer) stopSession(reason string) []Effect {
 		SessionID:  r.sessionID,
 		MatchMeta:  r.meta.Clone(),
 		StopReason: reason,
+		ErrorCount: r.sessionErrors,
 	}
 	r.sessionState = model.SessionIdle
 	r.sessionID = ""

@@ -166,8 +166,11 @@ func (s *Store) InitSession(sessionID string, manifest model.SessionManifest) er
 	}
 
 	// Create events and cameras directories
-	_ = os.MkdirAll(filepath.Join(sessionDir, "events"), 0755)
-	_ = os.MkdirAll(filepath.Join(sessionDir, "cameras"), 0755)
+	for _, subdir := range []string{"events", "cameras"} {
+		if err := os.MkdirAll(filepath.Join(sessionDir, subdir), 0755); err != nil {
+			return err
+		}
+	}
 
 	manifestPath := filepath.Join(sessionDir, "session.json")
 	return WriteAtomicJSON(manifestPath, manifest)
@@ -195,13 +198,12 @@ func (s *Store) CommitSegment(sessionID string, safeDirName string, attemptID ui
 	finalFile := filepath.Join(attemptDir, fmt.Sprintf("%06d.mkv", seq))
 
 	// 1. Rename partial to finalized mkv
-	if _, err := os.Stat(partialFile); err == nil {
-		if err := os.Rename(partialFile, finalFile); err != nil {
-			return fmt.Errorf("failed to finalize segment mkv: %w", err)
-		}
+	if err := os.Rename(partialFile, finalFile); err != nil {
+		return fmt.Errorf("failed to finalize segment mkv: %w", err)
 	}
 
 	// 2. Commit sidecar
+	sidecar.RelativeMediaFile = filepath.Base(finalFile)
 	sidecarPath := filepath.Join(attemptDir, fmt.Sprintf("%06d.segment.json", seq))
 	if err := WriteAtomicJSON(sidecarPath, sidecar); err != nil {
 		return fmt.Errorf("failed to write segment sidecar: %w", err)
@@ -297,7 +299,9 @@ func (s *Store) FinalizeSession(sessionID string, manifest model.SessionManifest
 
 	// Remove .inprogress
 	inProgressPath := filepath.Join(sessionDir, ".inprogress")
-	_ = os.Remove(inProgressPath)
+	if err := os.Remove(inProgressPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove session marker: %w", err)
+	}
 
 	return syncDir(sessionDir)
 }
