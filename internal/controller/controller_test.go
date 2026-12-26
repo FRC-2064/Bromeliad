@@ -148,7 +148,18 @@ func TestT02_TriggerAndLingerTruthTable(t *testing.T) {
 	clk.Advance(16 * time.Second)
 	effs := r.HandleTick(clk.Now())
 
-	// Session should finalize
+	st := r.Status()
+	if st.SessionState != model.SessionClosing || st.CurrentSessionID == "" {
+		t.Fatalf("expected session closing after linger, got %+v", st)
+	}
+	if len(effs) != 2 || effs[0].Kind != EffectApplyCameraDesired || effs[0].DesiredState.Record ||
+		effs[0].DesiredState.SessionID != st.CurrentSessionID || effs[1].Kind != EffectNotifyStatus {
+		t.Fatalf("expected only camera stop and status, got %+v", effs)
+	}
+
+	effs = r.HandleWorkerReport(model.WorkerReport{
+		Kind: model.WorkerStopped, CameraID: camID, Generation: 1, SessionID: st.CurrentSessionID,
+	})
 	var finalized bool
 	for _, eff := range effs {
 		if eff.Kind == EffectFinalizeSession {
@@ -271,5 +282,76 @@ func TestDiskSafetyOverridesForceMode(t *testing.T) {
 	}
 	if r.Status().SessionState != model.SessionBlocked {
 		t.Fatalf("expected SessionBlocked, got %v", r.Status().SessionState)
+	}
+}
+
+func TestClosingWaitsForAllSupervisorsBeforeRestart(t *testing.T) {
+	r := newTestReducer(t, clock.NewMockClock(time.Now()))
+	for _, id := range []model.CameraID{"front", "rear"} {
+		r.HandleCameraDiscovery(model.CameraCandidateSet{
+			CameraID: id, Valid: true, Selected: model.StreamCandidate{ParsedURL: "http://camera.invalid/stream"},
+		})
+	}
+	r.HandleModeOverride(model.ModeForce)
+	id := r.Status().CurrentSessionID
+	checkClosing := func(effects []Effect) {
+		t.Helper()
+		for _, eff := range effects {
+			if eff.Kind != EffectNotifyStatus {
+				t.Fatalf("unexpected effect while waiting for stops: %+v", eff)
+			}
+		}
+		if st := r.Status(); st.SessionState != model.SessionClosing || st.CurrentSessionID != id {
+			t.Fatalf("lost closing session %s: %+v", id, st)
+		}
+	}
+
+	// Removal must not hide an outstanding worker from the session close.
+	stops := make(map[model.CameraID]bool)
+	for _, effects := range [][]Effect{
+		r.HandleCameraRemoval("front"),
+		r.HandleDiskStatus(model.DiskStatus{Mounted: true, Writable: true}),
+	} {
+		for _, eff := range effects {
+			switch eff.Kind {
+			case EffectApplyCameraDesired:
+				d := eff.DesiredState
+				if d.Record || d.SessionID != id || stops[d.CameraID] {
+					t.Fatalf("unexpected camera request: %+v", d)
+				}
+				stops[d.CameraID] = true
+			case EffectNotifyStatus:
+			default:
+				t.Fatalf("unexpected effect before stop acknowledgments: %+v", eff)
+			}
+		}
+	}
+	if !stops["front"] || !stops["rear"] {
+		t.Fatalf("missing stop requests: %v", stops)
+	}
+	checkClosing(r.HandleDiskStatus(model.DiskStatus{Mounted: true, Writable: true, ReserveSufficient: true}))
+
+	// A prior attempt may exit and retry before the supervisor reads the stop.
+	for _, kind := range []model.WorkerReportKind{model.WorkerExited, model.WorkerStarted, model.WorkerProgress, model.WorkerSegmentClosed} {
+		checkClosing(r.HandleWorkerReport(model.WorkerReport{Kind: kind, CameraID: "front", Generation: 1, SessionID: id}))
+	}
+	ack := model.WorkerReport{Kind: model.WorkerStopped, CameraID: "rear", Generation: 1, SessionID: id}
+	checkClosing(r.HandleWorkerReport(ack))
+	checkClosing(r.HandleWorkerReport(ack))
+	ack.CameraID = "front"
+	ack.Generation = 0
+	checkClosing(r.HandleWorkerReport(ack))
+	ack.Generation = 1
+	ack.SessionID = "stale"
+	checkClosing(r.HandleWorkerReport(ack))
+
+	ack.SessionID = id
+	effs := r.HandleWorkerReport(ack)
+	if len(effs) < 2 || effs[0].Kind != EffectFinalizeSession || effs[0].SessionID != id ||
+		effs[0].StopReason != "storage safety stop" || effs[1].Kind != EffectStartSession || effs[1].SessionID == id {
+		t.Fatalf("expected original stop reason and finalization before restart: %+v", effs)
+	}
+	if late := r.HandleWorkerReport(ack); len(late) != 0 {
+		t.Fatalf("accepted stale stop after restart: %+v", late)
 	}
 }

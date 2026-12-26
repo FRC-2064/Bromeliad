@@ -182,7 +182,8 @@ const (
 	WorkerFirstPacket
 	WorkerProgress
 	WorkerSegmentClosed
-	WorkerExited
+	WorkerExited  // One attempt exited. The supervisor may retry.
+	WorkerStopped // The supervisor applied a stop and finished all writes.
 )
 
 // SegmentReport contains verified completion metadata for a single closed segment.

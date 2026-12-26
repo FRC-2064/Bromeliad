@@ -110,7 +110,9 @@ func (s *Supervisor) loop() {
 			currentDesired = nextDesired
 			backoff = 1 * time.Second
 
-			if currentDesired.Record && currentDesired.SelectedURL != "" && currentDesired.SessionID != "" {
+			if !currentDesired.Record {
+				s.reportStopped(currentDesired)
+			} else if currentDesired.SelectedURL != "" && currentDesired.SessionID != "" {
 				attemptID++
 				childCancel, childDone, childProcess = s.spawnAttempt(currentDesired, attemptID)
 			}
@@ -130,7 +132,9 @@ func (s *Supervisor) loop() {
 				case nextDesired := <-s.desiredChan:
 					timer.Stop()
 					currentDesired = nextDesired
-					if currentDesired.Record && currentDesired.SelectedURL != "" && currentDesired.SessionID != "" {
+					if !currentDesired.Record {
+						s.reportStopped(currentDesired)
+					} else if currentDesired.SelectedURL != "" && currentDesired.SessionID != "" {
 						attemptID++
 						childCancel, childDone, childProcess = s.spawnAttempt(currentDesired, attemptID)
 					}
@@ -143,6 +147,19 @@ func (s *Supervisor) loop() {
 			}
 		}
 	}
+}
+
+// reportStopped acknowledges a stop even during retry backoff, when there
+// is no child left to report an exit. Any prior child has closed its log,
+// finished segment commits and delivered all attempt reports before this.
+func (s *Supervisor) reportStopped(d model.DesiredState) {
+	s.report(model.WorkerReport{
+		Kind:       model.WorkerStopped,
+		Generation: d.Generation,
+		SessionID:  d.SessionID,
+		CameraID:   s.cameraID,
+		At:         s.clk.Now(),
+	})
 }
 
 func (s *Supervisor) spawnAttempt(

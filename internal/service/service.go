@@ -32,6 +32,8 @@ type Service struct {
 	wg           sync.WaitGroup
 	mu           sync.Mutex
 	closed       bool
+	started      bool
+	shuttingDown bool // owned by the event loop
 	statusSubMu  sync.Mutex
 	statusSubs   map[uint64]chan model.ServiceStatus
 	nextStatusID uint64
@@ -128,6 +130,12 @@ func (s *Service) submit(f func()) {
 
 // Start begins background NT connections, supervisor loops, and ticker monitoring.
 func (s *Service) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.started {
+		return fmt.Errorf("service already started or closed")
+	}
+
 	// Scan and log any past interrupted sessions
 	if interrupted, err := s.store.ScanInterrupted(""); err == nil && len(interrupted) > 0 {
 		// Found interrupted sessions; non-destructive inspection
@@ -138,13 +146,17 @@ func (s *Service) Start() error {
 		return fmt.Errorf("failed to start NT adapter: %w", err)
 	}
 
-	s.wg.Add(1)
-	go s.eventLoop()
-
+	s.startEventLoop()
 	s.wg.Add(1)
 	go s.tickerLoop()
 
 	return nil
+}
+
+func (s *Service) startEventLoop() {
+	s.started = true
+	s.wg.Add(1)
+	go s.eventLoop()
 }
 
 func (s *Service) eventLoop() {
@@ -251,6 +263,9 @@ func (s *Service) applyEffects(effects []controller.Effect) {
 		case controller.EffectNotifyStatus:
 			_ = s.adapter.PublishStatus(eff.Status)
 			s.broadcastStatus(eff.Status)
+			if s.shuttingDown && eff.Status.CurrentSessionID == "" {
+				s.cancel()
+			}
 		}
 	}
 }
@@ -282,13 +297,20 @@ func (s *Service) SetMode(mode model.Mode) (model.ServiceStatus, error) {
 	}
 	done := make(chan model.ServiceStatus, 1)
 	s.submit(func() {
+		if s.shuttingDown {
+			close(done)
+			return
+		}
 		s.applyEffects(s.reducer.HandleModeOverride(mode))
 		st := s.reducer.Status()
 		s.broadcastStatus(st)
 		done <- st
 	})
 	select {
-	case st := <-done:
+	case st, ok := <-done:
+		if !ok {
+			return s.Status(), fmt.Errorf("service shutting down")
+		}
 		return st, nil
 	case <-time.After(3 * time.Second):
 		return s.Status(), fmt.Errorf("timed out updating recording mode")
@@ -346,36 +368,29 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.closed = true
+	started := s.started
 	s.mu.Unlock()
 
-	// 1. Tell reducer to shutdown
-	var shutdownEffects []controller.Effect
-	doneShutdown := make(chan struct{})
-	s.submit(func() {
-		shutdownEffects = s.reducer.HandleShutdown()
-		s.applyEffects(shutdownEffects)
-		close(doneShutdown)
-	})
-	select {
-	case <-doneShutdown:
-	case <-time.After(2 * time.Second):
+	// Keep processing worker reports until the final manifest has been written.
+	// Cancelling a supervisor first would kill FFmpeg during its graceful stop.
+	if started {
+		s.submit(func() {
+			s.shuttingDown = true
+			s.applyEffects(s.reducer.HandleShutdown())
+		})
+	} else {
+		s.cancel()
 	}
+	s.wg.Wait()
 
-	// 2. Stop camera supervisors
 	for _, sup := range s.supervisors {
 		_ = sup.Close()
 	}
 
-	// 3. Cancel service context and wait for event routines
-	s.cancel()
-	s.wg.Wait()
-
-	// 4. Close NT adapter
 	if s.adapter != nil {
 		_ = s.adapter.Close()
 	}
 
-	// 5. Close storage lock
 	if s.store != nil {
 		_ = s.store.Close()
 	}
