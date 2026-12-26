@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FRC-2064/Bromeliad/internal/config"
 	"github.com/FRC-2064/Bromeliad/internal/model"
@@ -81,5 +82,41 @@ func TestSessionManifestFailure(t *testing.T) {
 				t.Errorf("free space check hid the finalization failure: %+v", st)
 			}
 		})
+	}
+}
+
+// A failed final write must unblock Close and return its error to the caller.
+func TestShutdownReturnsFinalizationError(t *testing.T) {
+	root := t.TempDir()
+	s, err := NewService(config.Config{Storage: config.StorageConfig{RecordingRoot: root, ReserveBytes: 1}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.startEventLoop()
+	t.Cleanup(func() { s.cancel(); s.wg.Wait(); _ = s.adapter.Close(); _ = s.store.Close() })
+	st, err := s.SetMode(model.ModeForce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "sessions", st.CurrentSessionID)
+	manifest := filepath.Join(dir, "session.json")
+	if err := os.Rename(manifest, manifest+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(manifest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "finalize session") {
+			t.Fatalf("shutdown returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown stalled after failed finalization")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".inprogress")); err != nil {
+		t.Fatal(err)
 	}
 }

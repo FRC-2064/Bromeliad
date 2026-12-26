@@ -23,6 +23,9 @@ func TestSegmentFailureHealthAndRecovery(t *testing.T) {
 		if kind == model.WorkerSegmentClosed {
 			rep.Segment = &model.SegmentReport{Sequence: 2, Bytes: 5}
 		}
+		if kind == model.WorkerProgress {
+			rep.ProgressBytes = 1
+		}
 		r.HandleWorkerReport(rep)
 	}
 	report(model.WorkerFirstPacket, nil)
@@ -50,6 +53,13 @@ func TestSegmentFailureHealthAndRecovery(t *testing.T) {
 		t.Errorf("exit obscured failed commit: %+v", c)
 	}
 	for _, eff := range r.HandleModeOverride(model.ModeOff) {
+		if eff.Kind == EffectFinalizeSession {
+			t.Fatal("finalized before stop acknowledgment")
+		}
+	}
+	for _, eff := range r.HandleWorkerReport(model.WorkerReport{
+		Kind: model.WorkerStopped, CameraID: cam, Generation: 1, SessionID: id,
+	}) {
 		if eff.Kind == EffectFinalizeSession {
 			if eff.ErrorCount != 2 {
 				t.Fatalf("expected both commit failures in the manifest, got %d", eff.ErrorCount)

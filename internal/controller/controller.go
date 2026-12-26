@@ -32,6 +32,7 @@ type Effect struct {
 }
 
 type cameraRecord struct {
+	stopPending      bool
 	candidateSet     model.CameraCandidateSet
 	state            model.CameraState
 	health           model.CaptureHealth
@@ -47,6 +48,7 @@ type cameraRecord struct {
 
 // Reducer is a deterministic state machine managing sessions and cameras.
 type Reducer struct {
+	pendingFinalize  Effect
 	cfg              config.Config
 	clk              clock.Clock
 	bootID           string
@@ -174,19 +176,27 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 		return nil
 	}
 	// Generation fencing: ignore late reports from superseded generations
-	if rep.Generation != cam.generation {
+	if cam.generation == 0 || rep.Generation != cam.generation || (rep.SessionID != "" && rep.SessionID != r.sessionID) {
 		return nil
 	}
 
-	// Reports already queued when we stopped must not revive the worker.
-	// Still account for its final segment and exit.
-	if cam.state == model.CameraStopping || cam.state == model.CameraUnavailable {
+	// Count flushed bytes and commit results during a stop, but never
+	// restart a worker until its supervisor confirms that all writes finished.
+	if cam.stopPending {
 		switch rep.Kind {
-		case model.WorkerStarted, model.WorkerFirstPacket, model.WorkerProgress:
+		case model.WorkerFirstPacket, model.WorkerProgress:
+			if rep.ProgressBytes > 0 {
+				cam.totalBytes += rep.ProgressBytes
+			}
+			if rep.ProgressFrames > 0 {
+				cam.totalFrames += rep.ProgressFrames
+			}
+			return nil
+		case model.WorkerStopped, model.WorkerSegmentClosed, model.WorkerSegmentFailed:
+		default:
 			return nil
 		}
 	}
-
 	now := r.clk.Now()
 	switch rep.Kind {
 	case model.WorkerStarted:
@@ -222,6 +232,12 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 		if rep.Segment != nil {
 			cam.totalFrames += rep.Segment.Frames
 		}
+	case model.WorkerStopped:
+		if !cam.stopPending || rep.SessionID != r.sessionID {
+			return nil
+		}
+		cam.stopPending = false
+		cam.state = model.CameraIdle
 	case model.WorkerExited:
 		if rep.Error != nil {
 			// A nonzero FFmpeg exit can follow a failed final commit.
@@ -231,7 +247,7 @@ func (r *Reducer) HandleWorkerReport(rep model.WorkerReport) []Effect {
 			r.errorCount++
 		}
 		cam.health = model.CaptureFailed
-		if cam.state != model.CameraStopping && r.desiredRecording && cam.candidateSet.Valid {
+		if r.desiredRecording && cam.candidateSet.Valid {
 			cam.state = model.CameraBackoff
 		} else {
 			cam.state = model.CameraIdle
@@ -280,7 +296,7 @@ func (r *Reducer) HandleShutdown() []Effect {
 func (r *Reducer) HandleSessionWriteFailure(err error) {
 	if r.sessionState == model.SessionActive {
 		for _, cam := range r.cameras {
-			if cam.state == model.CameraStarting && cam.generation == r.generation {
+			if cam.state == model.CameraStarting {
 				cam.state = model.CameraIdle
 			}
 		}
@@ -294,31 +310,7 @@ func (r *Reducer) HandleSessionWriteFailure(err error) {
 	r.sessionID = ""
 }
 
-func (r *Reducer) reconcile(triggerEvent string) []Effect {
-	var effects []Effect
-	now := r.clk.Now()
-
-	// 1. Check disk reserve safety: dominant safety stop
-	if !r.disk.ReserveSufficient || !r.disk.Mounted || !r.disk.Writable {
-		r.desiredRecording = false
-		r.desiredReason = "storage safety stop (reserve or mount failure)"
-		if r.storageError != "" {
-			r.desiredReason = r.storageError
-		}
-		if r.sessionState == model.SessionActive {
-			effects = append(effects, r.stopSession("storage safety stop")...)
-		}
-		r.sessionState = model.SessionBlocked
-		effects = append(effects, r.reconcileCameras()...)
-		effects = append(effects, r.notifyEffect())
-		return effects
-	}
-
-	if r.sessionState == model.SessionBlocked {
-		r.sessionState = model.SessionIdle
-	}
-
-	// 2. Calculate desired recording state
+func (r *Reducer) updateRecordingIntent(now time.Time) {
 	switch r.mode {
 	case model.ModeOff:
 		r.desiredRecording = false
@@ -407,58 +399,78 @@ func (r *Reducer) reconcile(triggerEvent string) []Effect {
 			}
 		}
 	}
-
-	// 3. Reconcile session state
-	if r.desiredRecording {
-		if r.sessionState == model.SessionIdle {
-			r.sessionErrors = 0
-			r.storageError = ""
-			r.sessionState = model.SessionActive
-			r.sessionStartTime = now
-			r.sessionID = fmt.Sprintf("%s_%s", now.UTC().Format("20060102_150405"), newRandomID(4))
-			r.generation++
-			// Reset continuity progress for new session
-			for _, cam := range r.cameras {
-				cam.capturedProgress = false
-			}
-			effects = append(effects, Effect{
-				Kind:      EffectStartSession,
-				SessionID: r.sessionID,
-				MatchMeta: r.meta.Clone(),
-			})
-		}
-	} else {
-		if r.sessionState == model.SessionActive {
-			effects = append(effects, r.stopSession(r.desiredReason)...)
-		} else if r.storageError != "" {
-			// A free-space check alone cannot confirm that writes work.
-			r.sessionState = model.SessionBlocked
-			r.desiredReason = r.storageError
-		}
-	}
-
-	// 4. Reconcile cameras
-	effects = append(effects, r.reconcileCameras()...)
-
-	// 5. Publish status snapshot
-	effects = append(effects, r.notifyEffect())
-	return effects
 }
 
-func (r *Reducer) stopSession(reason string) []Effect {
-	r.sessionState = model.SessionClosed
-	eff := Effect{
-		Kind:       EffectFinalizeSession,
-		SessionID:  r.sessionID,
-		MatchMeta:  r.meta.Clone(),
-		StopReason: reason,
-		ErrorCount: r.sessionErrors,
+func (r *Reducer) reconcile(triggerEvent string) []Effect {
+	var effects []Effect
+	now := r.clk.Now()
+	blocked := !r.disk.ReserveSufficient || !r.disk.Mounted || !r.disk.Writable
+	if blocked {
+		r.desiredRecording = false
+		r.desiredReason = "storage safety stop (reserve or mount failure)"
+	} else {
+		r.updateRecordingIntent(now)
 	}
-	r.sessionState = model.SessionIdle
-	r.sessionID = ""
-	r.lingerActive = false
-	r.unknownActive = false
-	return []Effect{eff}
+
+	if r.sessionState == model.SessionActive && !r.desiredRecording {
+		reason := r.desiredReason
+		if blocked {
+			reason = "storage safety stop"
+		}
+		r.sessionState = model.SessionClosing
+		r.pendingFinalize = Effect{
+			Kind:       EffectFinalizeSession,
+			SessionID:  r.sessionID,
+			MatchMeta:  r.meta.Clone(),
+			StopReason: reason,
+		}
+		r.lingerActive = false
+		r.unknownActive = false
+		effects = append(effects, r.reconcileCameras()...)
+	}
+
+	if r.sessionState == model.SessionClosing {
+		for _, cam := range r.cameras {
+			if cam.stopPending {
+				return append(effects, r.notifyEffect())
+			}
+		}
+		r.pendingFinalize.ErrorCount = r.sessionErrors
+		effects = append(effects, r.pendingFinalize)
+		r.pendingFinalize = Effect{}
+		r.sessionState = model.SessionIdle
+		r.sessionID = ""
+	}
+
+	// Intent can change while cameras drain. Apply it only after finalization.
+	if r.storageError != "" && !r.desiredRecording {
+		r.sessionState = model.SessionBlocked
+		r.desiredReason = r.storageError
+	} else if blocked {
+		r.sessionState = model.SessionBlocked
+	} else if r.sessionState == model.SessionBlocked {
+		r.sessionState = model.SessionIdle
+	}
+	if r.desiredRecording && r.sessionState == model.SessionIdle {
+		r.sessionErrors = 0
+		r.storageError = ""
+		r.sessionState = model.SessionActive
+		r.sessionStartTime = now
+		r.sessionID = fmt.Sprintf("%s_%s", now.UTC().Format("20060102_150405"), newRandomID(4))
+		r.generation++
+		// Reset continuity progress for new session
+		for _, cam := range r.cameras {
+			cam.capturedProgress = false
+		}
+		effects = append(effects, Effect{
+			Kind:      EffectStartSession,
+			SessionID: r.sessionID,
+			MatchMeta: r.meta.Clone(),
+		})
+	}
+
+	effects = append(effects, r.reconcileCameras()...)
+	return append(effects, r.notifyEffect())
 }
 
 func (r *Reducer) reconcileCameras() []Effect {
@@ -476,7 +488,7 @@ func (r *Reducer) reconcileCameras() []Effect {
 
 		if shouldRecord {
 			switch cam.state {
-			case model.CameraIdle, model.CameraStopping, model.CameraBackoff:
+			case model.CameraIdle, model.CameraBackoff:
 				// Rediscovery can precede the old worker's exit. Fence its
 				// reports even when restarting within the same session.
 				if cam.state != model.CameraBackoff {
@@ -501,6 +513,7 @@ func (r *Reducer) reconcileCameras() []Effect {
 		} else {
 			switch cam.state {
 			case model.CameraStarting, model.CameraRecording, model.CameraBackoff:
+				cam.stopPending = true
 				cam.state = model.CameraStopping
 				effects = append(effects, Effect{
 					Kind: EffectApplyCameraDesired,

@@ -32,6 +32,9 @@ type Service struct {
 	wg           sync.WaitGroup
 	mu           sync.Mutex
 	closed       bool
+	started      bool
+	shutdownErr  error
+	shuttingDown bool // owned by the event loop
 	statusSubMu  sync.Mutex
 	statusSubs   map[uint64]chan model.ServiceStatus
 	nextStatusID uint64
@@ -131,6 +134,12 @@ func (s *Service) submit(f func()) {
 
 // Start begins background NT connections, supervisor loops, and ticker monitoring.
 func (s *Service) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.started {
+		return fmt.Errorf("service already started or closed")
+	}
+
 	// Scan and log any past interrupted sessions
 	if interrupted, err := s.store.ScanInterrupted(""); err == nil && len(interrupted) > 0 {
 		// Found interrupted sessions; non-destructive inspection
@@ -146,13 +155,17 @@ func (s *Service) Start() error {
 		s.handleCameraStreams(sc.ID, []string{sc.URL})
 	}
 
-	s.wg.Add(1)
-	go s.eventLoop()
-
+	s.startEventLoop()
 	s.wg.Add(1)
 	go s.tickerLoop()
 
 	return nil
+}
+
+func (s *Service) startEventLoop() {
+	s.started = true
+	s.wg.Add(1)
+	go s.eventLoop()
 }
 
 func (s *Service) eventLoop() {
@@ -208,6 +221,9 @@ func (s *Service) applyEffects(effects []controller.Effect) error {
 	for _, eff := range effects {
 		switch eff.Kind {
 		case controller.EffectStartSession:
+			if writeErr != nil {
+				continue
+			}
 			manifest := model.SessionManifest{
 				SchemaVersion:    model.SchemaVersionManifest,
 				ApplicationBuild: "bromeliad-v2",
@@ -273,6 +289,9 @@ func (s *Service) applyEffects(effects []controller.Effect) error {
 			}
 			_ = s.adapter.PublishStatus(eff.Status)
 			s.broadcastStatus(eff.Status)
+			if s.shuttingDown && eff.Status.CurrentSessionID == "" {
+				s.cancel()
+			}
 		}
 	}
 	if writeErr != nil {
@@ -280,6 +299,10 @@ func (s *Service) applyEffects(effects []controller.Effect) error {
 		st := s.reducer.Status()
 		_ = s.adapter.PublishStatus(st)
 		s.broadcastStatus(st)
+		if s.shuttingDown {
+			s.shutdownErr = writeErr
+			s.cancel()
+		}
 	}
 	return writeErr
 }
@@ -312,13 +335,20 @@ func (s *Service) SetMode(mode model.Mode) (model.ServiceStatus, error) {
 	done := make(chan model.ServiceStatus, 1)
 	var writeErr error
 	s.submit(func() {
+		if s.shuttingDown {
+			close(done)
+			return
+		}
 		writeErr = s.applyEffects(s.reducer.HandleModeOverride(mode))
 		st := s.reducer.Status()
 		s.broadcastStatus(st)
 		done <- st
 	})
 	select {
-	case st := <-done:
+	case st, ok := <-done:
+		if !ok {
+			return s.Status(), fmt.Errorf("service shutting down")
+		}
 		return st, writeErr
 	case <-time.After(3 * time.Second):
 		return s.Status(), fmt.Errorf("timed out updating recording mode")
@@ -376,37 +406,32 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.closed = true
+	started := s.started
 	s.mu.Unlock()
 
-	// 1. Tell reducer to shutdown
-	var shutdownErr error
-	doneShutdown := make(chan error, 1)
-	s.submit(func() {
-		doneShutdown <- s.applyEffects(s.reducer.HandleShutdown())
-	})
-	select {
-	case shutdownErr = <-doneShutdown:
-	case <-time.After(2 * time.Second):
+	// Keep processing worker reports until the final manifest has been written.
+	// Cancelling a supervisor first would kill FFmpeg during its graceful stop.
+	if started {
+		s.submit(func() {
+			s.shuttingDown = true
+			s.applyEffects(s.reducer.HandleShutdown())
+		})
+	} else {
+		s.cancel()
 	}
+	s.wg.Wait()
 
-	// 2. Stop camera supervisors
 	for _, sup := range s.supervisors {
 		_ = sup.Close()
 	}
 
-	// 3. Cancel service context and wait for event routines
-	s.cancel()
-	s.wg.Wait()
-
-	// 4. Close NT adapter
 	if s.adapter != nil {
 		_ = s.adapter.Close()
 	}
 
-	// 5. Close storage lock
 	if s.store != nil {
 		_ = s.store.Close()
 	}
 
-	return shutdownErr
+	return s.shutdownErr
 }
