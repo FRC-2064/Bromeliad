@@ -13,30 +13,34 @@ import (
 	nt4 "github.com/levifitzpatrick1/go-nt4"
 )
 
+const controlTopic = "/FMSInfo/FMSControlData"
+
 type ControlCallback func(knowledge model.ControlKnowledge, meta model.MatchMetadata)
+type MetadataCallback func(meta model.MatchMetadata)
 type CameraCallback func(topic string, rawStreams []string, announced bool, unannounced bool, invalidated bool)
 type StatusCallback func(status nt4.Status)
 
 // Adapter bridges go-nt4 NetworkTables client with Bromeliad state processing.
 type Adapter struct {
-	cfg       config.Config
-	client    *nt4.Client
-	fmsParser *FMSParser
-	onControl ControlCallback
-	onCamera  CameraCallback
-	onStatus  StatusCallback
-	publisher *nt4.Publisher
-	fmsSub    *nt4.Subscription
-	camSub    *nt4.Subscription
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	mu        sync.Mutex
-	closed    bool
+	cfg        config.Config
+	client     *nt4.Client
+	fmsParser  *FMSParser
+	onControl  ControlCallback
+	onMetadata MetadataCallback
+	onCamera   CameraCallback
+	onStatus   StatusCallback
+	publisher  *nt4.Publisher
+	fmsSub     *nt4.Subscription
+	camSub     *nt4.Subscription
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	mu         sync.Mutex
+	closed     bool
 }
 
 // NewAdapter constructs an unstarted NT4 adapter.
-func NewAdapter(cfg config.Config, onControl ControlCallback, onCamera CameraCallback, onStatus StatusCallback) (*Adapter, error) {
+func NewAdapter(cfg config.Config, onControl ControlCallback, onMetadata MetadataCallback, onCamera CameraCallback, onStatus StatusCallback) (*Adapter, error) {
 	clientOpts := nt4.ClientOptions{
 		ServerAddress:   cfg.NT.ServerAddress,
 		Port:            cfg.NT.Port,
@@ -53,14 +57,15 @@ func NewAdapter(cfg config.Config, onControl ControlCallback, onCamera CameraCal
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Adapter{
-		cfg:       cfg,
-		client:    cli,
-		fmsParser: NewFMSParser(cfg.NT.NumericCompatibility),
-		onControl: onControl,
-		onCamera:  onCamera,
-		onStatus:  onStatus,
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:        cfg,
+		client:     cli,
+		fmsParser:  NewFMSParser(cfg.NT.NumericCompatibility),
+		onControl:  onControl,
+		onMetadata: onMetadata,
+		onCamera:   onCamera,
+		onStatus:   onStatus,
+		ctx:        ctx,
+		cancel:     cancel,
 	}, nil
 }
 
@@ -104,17 +109,15 @@ func (a *Adapter) Start() error {
 
 	// 5. Launch consumer routines
 	a.wg.Add(3)
-	go a.consumeSubscription(a.fmsSub, true)
-	go a.consumeSubscription(a.camSub, false)
+	go a.consumeSubscription(fmsSub.Events(), fmsSub.Err(), true)
+	go a.consumeSubscription(camSub.Events(), camSub.Err(), false)
 	go a.consumeStateChanges()
 
 	return nil
 }
 
-func (a *Adapter) consumeSubscription(sub *nt4.Subscription, isFMS bool) {
+func (a *Adapter) consumeSubscription(events <-chan nt4.Event, errs <-chan error, isFMS bool) {
 	defer a.wg.Done()
-	events := sub.Events()
-	errs := sub.Err()
 
 	for {
 		select {
@@ -128,11 +131,13 @@ func (a *Adapter) consumeSubscription(sub *nt4.Subscription, isFMS bool) {
 				}
 				continue
 			}
-			if err != nil && a.onControl != nil {
+			if isFMS && err != nil && a.onControl != nil {
 				a.onControl(model.ControlKnowledge{
 					State:  model.ControlUnknown,
 					Reason: fmt.Sprintf("subscription error: %v", err),
-				}, a.fmsParser.CurrentMetadata())
+				}, model.MatchMetadata{})
+				// A failed subscription can still have buffered control samples.
+				return
 			}
 		case ev, ok := <-events:
 			if !ok {
@@ -153,8 +158,11 @@ func (a *Adapter) handleEvent(ev nt4.Event, isFMS bool) {
 	switch ev.Kind {
 	case nt4.ValueReceived:
 		if isFMS {
-			if a.fmsParser.ParseTopicUpdate(topic, ev.Sample.Value, ev.Epoch, ev.Sample.Timestamp) {
-				if strings.HasSuffix(topic, "/FMSControlData") && a.onControl != nil {
+			if !a.fmsParser.ParseTopicUpdate(topic, ev.Sample.Value, ev.Epoch, ev.Sample.Timestamp) {
+				return
+			}
+			if topic == controlTopic {
+				if a.onControl != nil {
 					a.onControl(model.ControlKnowledge{
 						State:      model.ControlKnownCurrent,
 						Reason:     "FMSControlData received",
@@ -162,6 +170,8 @@ func (a *Adapter) handleEvent(ev nt4.Event, isFMS bool) {
 						ReceivedAt: ev.ReceivedAt,
 					}, a.fmsParser.CurrentMetadata())
 				}
+			} else if a.onMetadata != nil {
+				a.onMetadata(a.fmsParser.CurrentMetadata())
 			}
 		} else {
 			if strings.HasSuffix(topic, "/streams") && a.onCamera != nil {
@@ -175,12 +185,12 @@ func (a *Adapter) handleEvent(ev nt4.Event, isFMS bool) {
 		}
 	case nt4.ServerUnannounced:
 		if isFMS {
-			if a.onControl != nil {
+			if topic == controlTopic && a.onControl != nil {
 				a.onControl(model.ControlKnowledge{
 					State:  model.ControlUnknown,
 					Reason: "server unannounced FMS topic",
 					Epoch:  ev.Epoch,
-				}, a.fmsParser.CurrentMetadata())
+				}, model.MatchMetadata{})
 			}
 		} else {
 			if a.onCamera != nil {
@@ -189,12 +199,12 @@ func (a *Adapter) handleEvent(ev nt4.Event, isFMS bool) {
 		}
 	case nt4.LocalInvalidated:
 		if isFMS {
-			if a.onControl != nil {
+			if topic == controlTopic && a.onControl != nil {
 				a.onControl(model.ControlKnowledge{
 					State:  model.ControlUnknown,
 					Reason: "transport local invalidated",
 					Epoch:  ev.Epoch,
-				}, a.fmsParser.CurrentMetadata())
+				}, model.MatchMetadata{})
 			}
 		} else {
 			if a.onCamera != nil {
@@ -226,7 +236,7 @@ func (a *Adapter) consumeStateChanges() {
 						Reason:     fmt.Sprintf("NT connection offline (%v)", status.State),
 						Epoch:      status.Epoch,
 						ReceivedAt: time.Now(),
-					}, a.fmsParser.CurrentMetadata())
+					}, model.MatchMetadata{})
 				}
 			}
 		}

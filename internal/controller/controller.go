@@ -110,13 +110,25 @@ func (r *Reducer) evaluateTrigger() bool {
 	}
 }
 
-// HandleControl processes incoming control and match metadata updates.
+// HandleControl records control knowledge and the last valid control sample.
 func (r *Reducer) HandleControl(knowledge model.ControlKnowledge, meta model.MatchMetadata) []Effect {
 	r.control = knowledge
 	if meta.ControlValid {
 		r.meta = meta
 	}
 	return r.reconcile("control update")
+}
+
+// HandleMetadata updates match labels without changing the control sample or triggering recording.
+func (r *Reducer) HandleMetadata(meta model.MatchMetadata) []Effect {
+	r.meta.EventName = meta.EventName
+	r.meta.MatchNumber = meta.MatchNumber
+	r.meta.ReplayNumber = meta.ReplayNumber
+	r.meta.MatchType = meta.MatchType
+	r.meta.StationNumber = meta.StationNumber
+	r.meta.IsRedAlliance = meta.IsRedAlliance
+	r.meta.AllianceValid = meta.AllianceValid
+	return []Effect{r.notifyEffect()}
 }
 
 // HandleCameraDiscovery registers or updates a camera candidate endpoint set.
