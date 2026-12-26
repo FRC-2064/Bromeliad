@@ -484,6 +484,7 @@ func inspectCameraDir(
 
 	attemptEntries, _ := os.ReadDir(camPath)
 	var segments []SegmentFile
+	var committed int
 	var logs []SessionFile
 	var totalBytes int64
 	var totalFrames int64
@@ -537,10 +538,12 @@ func inspectCameraDir(
 
 			switch {
 			case strings.HasSuffix(f.Name(), ".mkv"):
-				isPartial := strings.HasSuffix(f.Name(), ".partial.mkv")
 				seqStr := strings.TrimSuffix(strings.TrimSuffix(f.Name(), ".partial.mkv"), ".mkv")
 				seq, _ := strconv.ParseUint(seqStr, 10, 64)
 				sc := sidecars[f.Name()]
+				// A failed sidecar write leaves a renamed MKV. Keep all media
+				// discoverable, but only count complete media/sidecar pairs.
+				isPartial := strings.HasSuffix(f.Name(), ".partial.mkv") || sc == nil
 				var dur float64
 				var frames int64
 				if sc != nil {
@@ -561,8 +564,11 @@ func inspectCameraDir(
 					ModTime:         fi.ModTime().UTC(),
 					Sidecar:         sc,
 				})
-				totalBytes += fi.Size()
-				totalFrames += frames
+				if !isPartial {
+					committed++
+					totalBytes += fi.Size()
+					totalFrames += frames
+				}
 
 			case strings.HasSuffix(f.Name(), ".log"):
 				logs = append(logs, SessionFile{
@@ -593,7 +599,7 @@ func inspectCameraDir(
 			DisplayName:   displayName,
 			SafeDirName:   safeDir,
 			TotalAttempts: totalAttempts,
-			TotalSegments: len(segments),
+			TotalSegments: committed,
 			TotalBytes:    totalBytes,
 			TotalFrames:   totalFrames,
 		},

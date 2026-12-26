@@ -223,6 +223,30 @@ func (s *Supervisor) spawnAttempt(
 		var firstPacketSeen bool
 		currentSeq := firstSegmentSequence
 
+		commit := func(sidecar model.SegmentSidecar) {
+			rep := model.WorkerReport{
+				Generation: d.Generation,
+				SessionID:  d.SessionID,
+				CameraID:   s.cameraID,
+				AttemptID:  attemptID,
+				At:         sidecar.LocalEndTime,
+			}
+			if err := s.store.CommitSegment(d.SessionID, s.safeDirName, attemptID, sidecar.Sequence, sidecar); err != nil {
+				rep.Kind = model.WorkerSegmentFailed
+				rep.Error = fmt.Errorf("commit segment %d: %w", sidecar.Sequence, err)
+			} else {
+				rep.Kind = model.WorkerSegmentClosed
+				rep.Segment = &model.SegmentReport{
+					Sequence:       sidecar.Sequence,
+					RelativePath:   sidecar.RelativeMediaFile,
+					Bytes:          sidecar.Bytes,
+					Duration:       sidecar.LocalEndTime.Sub(sidecar.LocalStartTime),
+					ClosedEvidence: sidecar.ClosedEvidence,
+				}
+			}
+			s.report(rep)
+		}
+
 		commitRotated := func() {
 			for {
 				nextPartial := filepath.Join(attemptDir, fmt.Sprintf("%06d.partial.mkv", currentSeq+1))
@@ -252,22 +276,8 @@ func (s *Supervisor) spawnAttempt(
 					Bytes:             segBytes,
 					ClosedEvidence:    "next segment appeared",
 				}
-				_ = s.store.CommitSegment(d.SessionID, s.safeDirName, attemptID, currentSeq, sidecar)
-				s.report(model.WorkerReport{
-					Kind:       model.WorkerSegmentClosed,
-					Generation: d.Generation,
-					SessionID:  d.SessionID,
-					CameraID:   s.cameraID,
-					AttemptID:  attemptID,
-					At:         now,
-					Segment: &model.SegmentReport{
-						Sequence:       currentSeq,
-						RelativePath:   fmt.Sprintf("%06d.mkv", currentSeq),
-						Bytes:          segBytes,
-						Duration:       s.cfg.SegmentTargetDuration,
-						ClosedEvidence: "next segment appeared",
-					},
-				})
+				commit(sidecar)
+				// FFmpeg has already moved on, even if this commit failed.
 				currentSeq++
 			}
 		}
@@ -360,21 +370,7 @@ func (s *Supervisor) spawnAttempt(
 						ExitReason:        fmt.Sprintf("exit code %d", exitCode),
 						ClosedEvidence:    "process exited",
 					}
-					_ = s.store.CommitSegment(d.SessionID, s.safeDirName, attemptID, currentSeq, sidecar)
-					s.report(model.WorkerReport{
-						Kind:       model.WorkerSegmentClosed,
-						Generation: d.Generation,
-						SessionID:  d.SessionID,
-						CameraID:   s.cameraID,
-						AttemptID:  attemptID,
-						At:         now,
-						Segment: &model.SegmentReport{
-							Sequence:       currentSeq,
-							RelativePath:   fmt.Sprintf("%06d.mkv", currentSeq),
-							Bytes:          fi.Size(),
-							ClosedEvidence: "process exited",
-						},
-					})
+					commit(sidecar)
 				}
 
 				s.report(model.WorkerReport{

@@ -195,7 +195,8 @@ func (s *Service) tickerLoop() {
 	}
 }
 
-func (s *Service) applyEffects(effects []controller.Effect) {
+func (s *Service) applyEffects(effects []controller.Effect) error {
+	var writeErr error
 	for _, eff := range effects {
 		switch eff.Kind {
 		case controller.EffectStartSession:
@@ -211,7 +212,9 @@ func (s *Service) applyEffects(effects []controller.Effect) {
 				Metadata:         eff.MatchMeta,
 				Cameras:          make(map[model.CameraID]model.CameraManifest),
 			}
-			_ = s.store.InitSession(eff.SessionID, manifest)
+			if err := s.store.InitSession(eff.SessionID, manifest); err != nil {
+				writeErr = fmt.Errorf("initialize session %s: %w", eff.SessionID, err)
+			}
 		case controller.EffectFinalizeSession:
 			now := s.clk.Now().UTC()
 			manifest := model.SessionManifest{
@@ -220,12 +223,20 @@ func (s *Service) applyEffects(effects []controller.Effect) {
 				SessionID:        eff.SessionID,
 				Finalized:        true,
 				StopReason:       eff.StopReason,
+				ErrorCount:       eff.ErrorCount,
 				EndedAt:          &now,
 				Metadata:         eff.MatchMeta,
 			}
-			_ = s.store.FinalizeSession(eff.SessionID, manifest)
+			if err := s.store.FinalizeSession(eff.SessionID, manifest); err != nil {
+				writeErr = fmt.Errorf("finalize session %s: %w", eff.SessionID, err)
+			}
 		case controller.EffectApplyCameraDesired:
 			d := eff.DesiredState
+			// Never start a worker without a manifest. Still deliver stops
+			// when writing the final manifest failed.
+			if writeErr != nil && d.Record {
+				continue
+			}
 			sup, exists := s.supervisors[d.CameraID]
 			if !exists {
 				_, displayName, safeDir, err := discovery.ExtractCameraIdentity(string(d.CameraID))
@@ -249,10 +260,20 @@ func (s *Service) applyEffects(effects []controller.Effect) {
 			}
 			sup.ApplyDesired(d)
 		case controller.EffectNotifyStatus:
+			if writeErr != nil {
+				continue
+			}
 			_ = s.adapter.PublishStatus(eff.Status)
 			s.broadcastStatus(eff.Status)
 		}
 	}
+	if writeErr != nil {
+		s.reducer.HandleSessionWriteFailure(writeErr)
+		st := s.reducer.Status()
+		_ = s.adapter.PublishStatus(st)
+		s.broadcastStatus(st)
+	}
+	return writeErr
 }
 
 // Status returns a thread-safe point-in-time status snapshot.
@@ -281,15 +302,16 @@ func (s *Service) SetMode(mode model.Mode) (model.ServiceStatus, error) {
 		return model.ServiceStatus{}, fmt.Errorf("invalid recording mode %q", mode)
 	}
 	done := make(chan model.ServiceStatus, 1)
+	var writeErr error
 	s.submit(func() {
-		s.applyEffects(s.reducer.HandleModeOverride(mode))
+		writeErr = s.applyEffects(s.reducer.HandleModeOverride(mode))
 		st := s.reducer.Status()
 		s.broadcastStatus(st)
 		done <- st
 	})
 	select {
 	case st := <-done:
-		return st, nil
+		return st, writeErr
 	case <-time.After(3 * time.Second):
 		return s.Status(), fmt.Errorf("timed out updating recording mode")
 	case <-s.ctx.Done():
@@ -349,15 +371,13 @@ func (s *Service) Close() error {
 	s.mu.Unlock()
 
 	// 1. Tell reducer to shutdown
-	var shutdownEffects []controller.Effect
-	doneShutdown := make(chan struct{})
+	var shutdownErr error
+	doneShutdown := make(chan error, 1)
 	s.submit(func() {
-		shutdownEffects = s.reducer.HandleShutdown()
-		s.applyEffects(shutdownEffects)
-		close(doneShutdown)
+		doneShutdown <- s.applyEffects(s.reducer.HandleShutdown())
 	})
 	select {
-	case <-doneShutdown:
+	case shutdownErr = <-doneShutdown:
 	case <-time.After(2 * time.Second):
 	}
 
@@ -380,5 +400,5 @@ func (s *Service) Close() error {
 		_ = s.store.Close()
 	}
 
-	return nil
+	return shutdownErr
 }
