@@ -76,6 +76,11 @@ func NewService(cfg config.Config, clk clock.Clock) (*Service, error) {
 				svc.applyEffects(svc.reducer.HandleControl(knowledge, meta))
 			})
 		},
+		func(meta model.MatchMetadata) {
+			svc.submit(func() {
+				svc.applyEffects(svc.reducer.HandleMetadata(meta))
+			})
+		},
 		func(topic string, rawStreams []string, announced, unannounced, invalidated bool) {
 			svc.submit(func() {
 				camID, _, _, err := discovery.ExtractCameraIdentity(topic)

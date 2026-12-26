@@ -23,7 +23,7 @@ The Java and C++ publishers can skip unchanged values. If we're sitting disabled
 
 ## What goes into the match information?
 
-These names are all under `/FMSInfo/`. [The parser](../internal/ntinput/fms.go) updates the match information as values arrive and [the adapter](../internal/ntinput/adapter.go) passes a snapshot to the controller on a valid control update.
+These names are all under `/FMSInfo/`. [The parser](../internal/ntinput/fms.go) updates the match information as values arrive. [The adapter](../internal/ntinput/adapter.go) forwards match updates even when the control word stays constant. They leave the control timestamp unchanged. Losing a match field or the camera subscription doesn't invalidate control.
 
 | Topic | NT type | How we use it |
 | --- | --- | --- |
