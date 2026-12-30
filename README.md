@@ -8,7 +8,7 @@ Bromeliad runs on the robot. [Kapok](https://github.com/FRC-2064/Kapok) runs on 
 
 If you're updating from a combined build, the old `bromeliad pit` and `bromeliad presenter` commands have moved to `kapok` and `kapok presenter`. The recorder still uses port 5805. The dashboard lives on the pit PC at [127.0.0.1:5806](http://127.0.0.1:5806).
 
-Keep your recording directory and NetworkTables settings when upgrading. Bromeliad accepts the old `http.roborio_*` settings but ignores them. Configure roboRIO log access in Kapok and remove any saved credentials from the robot configuration.
+Keep your recording directory and NetworkTables settings when upgrading. Bromeliad accepts the old `http.roborio_*` settings but ignores them. Configure SystemCore log access in Kapok and remove any saved credentials from the robot configuration.
 
 ## Installing it on the robot
 
@@ -78,7 +78,7 @@ A clean finish removes `.inprogress`. If we lose power, that marker and a `.part
 
 ## Getting the video back
 
-Point Kapok at the URL printed by the installer and use **Sync all new** after the session ends. Kapok also gets the robot logs directly from the roboRIO. Check the video and the logs on the PC before clearing anything off the robot.
+Point Kapok at the URL printed by the installer and use **Sync all new** after the session ends. Kapok also gets the robot logs directly from SystemCore. Check the video and the logs on the PC before clearing anything off the robot.
 
 If you want to check on the recorder directly, use the API. A 404 at `/` is expected. Substitute the coprocessor's address for `bromeliad.local` if needed.
 
@@ -97,7 +97,7 @@ One easy thing to mix up is the two `mode` fields in `GET /api/status`. The oute
 | --- | --- |
 | `GET /api/info` | Version, instance name, recording directory and whether FFmpeg is available |
 | `GET /api/events` | A server-sent event stream starting with a `status` snapshot, followed by status updates and live `log` events |
-| `GET /api/sessions/<id>/files/<path>` | A single file from the session. Supports byte ranges so a player can seek through a clip. |
+| `GET /api/sessions/<id>/files/<path>` | A single file from the session. Supports byte ranges. Kapok sends `X-Kapok-Transfer: 1` for finalized files to request a strong SHA-256 ETag for verified `If-Range` retries. Active and interrupted sessions return 409 for this header. |
 | `GET /api/logs/bromeliad` and `GET /api/logs/service` | Recording logs and the service log respectively |
 | `POST /api/mode` | Changes the recording mode. The JSON body for returning to the normal trigger is `{"mode":"auto"}`. |
 

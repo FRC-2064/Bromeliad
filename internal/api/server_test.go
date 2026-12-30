@@ -150,6 +150,28 @@ func TestRecorderAPI(t *testing.T) {
 	if got := request("GET", base+"/files/cameras/Intake_1111/0001/000001.mkv", "", 200); got != "mkv-bytes-hello" {
 		t.Fatalf("unexpected video content %q", got)
 	}
+	transfer := func(tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", base+"/files/cameras/Intake_1111/0001/000001.mkv", nil)
+		req.Header.Set("X-Kapok-Transfer", "1")
+		if tag != "" {
+			req.Header.Set("If-Range", tag)
+			req.Header.Set("Range", "bytes=10-")
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	full := transfer("")
+	tag := full.Header().Get("ETag")
+	if full.Code != 200 || !strings.HasPrefix(tag, `"sha256-`) {
+		t.Fatalf("missing strong validator: %v", full)
+	}
+	if tail := transfer(tag); tail.Code != 206 || tail.Body.String() != "hello" || tail.Header().Get("Content-Range") != "bytes 10-14/15" {
+		t.Fatalf("bad resume: %v", tail)
+	}
+	if stale := transfer(`"stale"`); stale.Code != 200 || stale.Body.String() != "mkv-bytes-hello" {
+		t.Fatalf("bad fallback: %v", stale)
+	}
 	request("DELETE", "/api/logs/service", "", 200)
 	if len(logBuf.Snapshot()) != 0 {
 		t.Fatal("service logs not cleared")
@@ -181,6 +203,13 @@ func TestRecorderAPI(t *testing.T) {
 	// A bulk cleanup request may include stale IDs or an active session.
 	// Only the explicitly selected, completed recording may be removed.
 	active := state.Service.CurrentSessionID
+	activeReq := httptest.NewRequest("GET", "/api/sessions/"+active+"/files/session.json", nil)
+	activeReq.Header.Set("X-Kapok-Transfer", "1")
+	activeRes := httptest.NewRecorder()
+	handler.ServeHTTP(activeRes, activeReq)
+	if activeRes.Code != http.StatusConflict {
+		t.Fatalf("active sync returned %d", activeRes.Code)
+	}
 	request("DELETE", "/api/sessions/"+active, "", 409)
 	cleanup := request("POST", "/api/logs/bromeliad/cleanup", `{"items":[{"session_id":"`+sessID+`","relative_path":"cameras/Intake_1111/0001/ffmpeg.0001.log"}]}`, 200)
 	if !strings.Contains(cleanup, `"deleted":["`+sessID+`/cameras/Intake_1111/0001/ffmpeg.0001.log"]`) {

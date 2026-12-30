@@ -3,6 +3,7 @@ package api
 
 import (
 	"archive/tar"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,7 +69,8 @@ func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"instance_name":    cfg.Instance.Name,
 		"profile":          cfg.Instance.Profile,
 		"team_number":      cfg.NT.TeamNumber,
-		"roborio_host":     cfg.NT.ServerAddress,
+		"systemcore_host":  cfg.NT.ServerAddress,
+		"roborio_host":     cfg.NT.ServerAddress, // legacy clients
 		"recording_root":   cfg.Storage.RecordingRoot,
 	})
 }
@@ -79,7 +81,8 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"mode":                  "coprocessor",
 		"coprocessor_reachable": true,
 		"service":               st,
-		"roborio_host":          s.svc.Config().NT.ServerAddress,
+		"systemcore_host":       s.svc.Config().NT.ServerAddress,
+		"roborio_host":          s.svc.Config().NT.ServerAddress, // legacy clients
 	})
 }
 
@@ -292,6 +295,37 @@ func (s *server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(strings.ToLower(fullPath), ".mkv") {
 		w.Header().Set("Content-Type", "video/x-matroska")
+	}
+	// Only sync clients need a content validator. Ordinary playback and
+	// previews keep their existing first-byte latency.
+	w.Header().Add("Vary", "X-Kapok-Transfer")
+	if r.Header.Get("X-Kapok-Transfer") == "1" {
+		marker := filepath.Join(s.svc.Store().Root(), "sessions", id, ".inprogress")
+		if _, err := os.Stat(marker); !os.IsNotExist(err) || s.svc.Status().CurrentSessionID == id {
+			writeError(w, http.StatusConflict, "session is not finalized")
+			return
+		}
+		h := sha256.New()
+		buf := make([]byte, 256<<10)
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+			n, err := f.Read(buf)
+			h.Write(buf[:n])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				writeError(w, 500, "reading session file")
+				return
+			}
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeError(w, 500, "seeking session file")
+			return
+		}
+		w.Header().Set("ETag", fmt.Sprintf(`"sha256-%x"`, h.Sum(nil)))
 	}
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
