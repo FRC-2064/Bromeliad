@@ -1,17 +1,23 @@
 // Bromeliad is a dedicated Linux recording appliance for FRC robot coprocessors.
 // It watches NetworkTables for robot/FMS state and CameraServer announcements,
-// and streams video directly from camera servers to local storage via FFmpeg.
+// streams video directly from camera servers to local storage via FFmpeg, and
+// serves recordings to Kapok over HTTP.
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/FRC-2064/Bromeliad/internal/api"
 	"github.com/FRC-2064/Bromeliad/internal/config"
 	"github.com/FRC-2064/Bromeliad/internal/model"
 	"github.com/FRC-2064/Bromeliad/internal/service"
@@ -36,6 +42,7 @@ func run() error {
 	port := fs.Int("port", 0, "NetworkTables server port override")
 	recPath := fs.String("path", "", "storage recording root directory")
 	modeStr := fs.String("mode", "", "recording mode override: auto, force, off")
+	httpAddr := fs.String("http", "", "HTTP recorder API listen address override (e.g. :5805, or 'off' to disable)")
 	checkMode := fs.Bool("check", false, "validate configuration and system dependencies, then exit")
 	showVersion := fs.Bool("version", false, "print version information and exit")
 
@@ -44,6 +51,10 @@ func run() error {
 			return nil
 		}
 		return err
+	}
+
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q: Bromeliad only runs the recorder", fs.Arg(0))
 	}
 
 	if *showVersion {
@@ -87,6 +98,16 @@ func run() error {
 	if *modeStr != "" {
 		cfg.Recording.Mode = model.Mode(*modeStr)
 	}
+	if *httpAddr != "" {
+		if strings.EqualFold(*httpAddr, "off") || strings.EqualFold(*httpAddr, "false") || strings.EqualFold(*httpAddr, "none") {
+			disabled := false
+			cfg.HTTP.Enabled = &disabled
+		} else {
+			enabled := true
+			cfg.HTTP.Enabled = &enabled
+			cfg.HTTP.ListenAddr = *httpAddr
+		}
+	}
 
 	cfg, err = config.NormalizeConfig(cfg)
 	if err != nil {
@@ -103,15 +124,17 @@ func run() error {
 	}
 
 	if *checkMode {
-		fmt.Printf("Configuration check: OK (profile: %s, mode: %s, server: %s:%d, root: %s)\n",
-			cfg.Instance.Profile, cfg.Recording.Mode, cfg.NT.ServerAddress, cfg.NT.Port, cfg.Storage.RecordingRoot)
+		fmt.Printf("Configuration check: OK (profile: %s, mode: %s, server: %s:%d, root: %s, http: %s)\n",
+			cfg.Instance.Profile, cfg.Recording.Mode, cfg.NT.ServerAddress, cfg.NT.Port, cfg.Storage.RecordingRoot, cfg.HTTP.ListenAddr)
 		return nil
 	}
 
-	// 4. Initialize logger
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+	// 4. Initialize logger (teed to in-memory ring buffer for live API diagnostics)
+	logBuf := service.NewLogRingBuffer(500)
+	textHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: cfg.Observability.LogLevel,
-	}))
+	})
+	logger := slog.New(service.NewTeeLogHandler(textHandler, logBuf))
 	slog.SetDefault(logger)
 
 	slog.Info("starting bromeliad",
@@ -121,6 +144,8 @@ func run() error {
 		"server", fmt.Sprintf("%s:%d", cfg.NT.ServerAddress, cfg.NT.Port),
 		"mode", cfg.Recording.Mode,
 		"path", cfg.Storage.RecordingRoot,
+		"http_enabled", cfg.HTTP.IsEnabled(),
+		"http_addr", cfg.HTTP.ListenAddr,
 	)
 
 	// 5. Instantiate and start service
@@ -134,12 +159,34 @@ func run() error {
 		return fmt.Errorf("failed to start service: %w", err)
 	}
 
-	// 6. Wait for OS signals for graceful shutdown
+	// 6. Start recorder API
+	var httpSrv *http.Server
+	if cfg.HTTP.IsEnabled() {
+		httpSrv = &http.Server{
+			Addr:              cfg.HTTP.ListenAddr,
+			Handler:           api.NewHandler(svc, logBuf, Version),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			slog.Info("recorder API listening", "addr", cfg.HTTP.ListenAddr)
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("http server error", "err", err)
+			}
+		}()
+	}
+
+	// 7. Wait for OS signals for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	sig := <-sigChan
 	slog.Info("received shutdown signal", "signal", sig.String())
+
+	if httpSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = httpSrv.Shutdown(ctx)
+		cancel()
+	}
 
 	// svc.Close() is called via defer
 	return nil

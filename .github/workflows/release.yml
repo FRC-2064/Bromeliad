@@ -17,7 +17,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23.x"
+          go-version-file: go.mod
 
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -36,7 +36,7 @@ jobs:
               -ldflags "-s -w -X main.Version=${version}" \
               -o "bromeliad-linux-${arch}" .
           done
-          sha256sum bromeliad-linux-* install.sh > checksums.txt
+          sha256sum bromeliad-linux-arm64 bromeliad-linux-amd64 install.sh > checksums.txt
 
       - name: Release and upload assets
         uses: softprops/action-gh-release@v2

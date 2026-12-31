@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,42 @@ type Config struct {
 	Storage       StorageConfig       `json:"storage"`
 	Observability ObservabilityConfig `json:"observability"`
 	Resources     ResourcesConfig     `json:"resources"`
+	HTTP          HTTPConfig          `json:"http"`
+}
+
+// HTTPConfig configures the recorder API.
+type HTTPConfig struct {
+	Enabled    *bool  `json:"enabled,omitempty"`
+	ListenAddr string `json:"listen_addr"`
+}
+
+// IsEnabled reports whether the HTTP server should run (defaults to true).
+func (h HTTPConfig) IsEnabled() bool {
+	if h.Enabled == nil {
+		return true
+	}
+	return *h.Enabled
+}
+
+// UnmarshalJSON accepts legacy robot configs without retaining the old
+// collector credentials. Other unknown fields still indicate a typo.
+func (h *HTTPConfig) UnmarshalJSON(b []byte) error {
+	type settings HTTPConfig
+	var input struct {
+		settings
+		Host     string   `json:"roborio_host"`
+		Port     int      `json:"roborio_port"`
+		User     string   `json:"roborio_user"`
+		Password string   `json:"roborio_password"`
+		LogPaths []string `json:"roborio_log_paths"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		return err
+	}
+	*h = HTTPConfig(input.settings)
+	return nil
 }
 
 type InstanceConfig struct {
@@ -477,6 +514,10 @@ func NormalizeConfig(c Config) (Config, error) {
 	}
 	if c.Resources.MaxCameraNameBytes <= 0 {
 		c.Resources.MaxCameraNameBytes = 1024
+	}
+
+	if c.HTTP.ListenAddr == "" {
+		c.HTTP.ListenAddr = ":5805"
 	}
 
 	return c, nil

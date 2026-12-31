@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/FRC-2064/Bromeliad/internal/config"
@@ -23,6 +22,8 @@ var (
 	ErrInvalidRoot      = errors.New("storage: invalid or missing recording root")
 	ErrInsufficientDisk = errors.New("storage: insufficient free disk space")
 	ErrSessionNotFound  = errors.New("storage: session not found")
+	ErrSessionActive    = errors.New("storage: cannot modify or delete active recording session")
+	ErrInvalidPath      = errors.New("storage: invalid or unsafe relative path")
 )
 
 type RootIdentity struct {
@@ -39,7 +40,7 @@ type RootLock struct {
 
 func (l *RootLock) Close() error {
 	if l.file != nil {
-		_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(l.file)
 		err := l.file.Close()
 		l.file = nil
 		return err
@@ -69,7 +70,7 @@ func NewStore(cfg config.StorageConfig, instanceName string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open lock file %q: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFileExclusive(lockFile); err != nil {
 		_ = lockFile.Close()
 		return nil, fmt.Errorf("%w: %q", ErrRootLocked, root)
 	}
@@ -105,6 +106,11 @@ func NewStore(cfg config.StorageConfig, instanceName string) (*Store, error) {
 		instance: instanceName,
 		lock:     lock,
 	}, nil
+}
+
+// Root returns the cleaned recording root directory path.
+func (s *Store) Root() string {
+	return s.root
 }
 
 // Close releases the root directory lock.
@@ -213,6 +219,76 @@ func (s *Store) FinalizeSession(sessionID string, manifest model.SessionManifest
 	sessionDir := filepath.Join(s.root, "sessions", sessionID)
 	manifestPath := filepath.Join(sessionDir, "session.json")
 
+	// Preserve fields written during InitSession when caller supplies a partial finalize manifest.
+	if data, err := os.ReadFile(manifestPath); err == nil {
+		var existing model.SessionManifest
+		if err := json.Unmarshal(data, &existing); err == nil {
+			if manifest.SchemaVersion == 0 {
+				manifest.SchemaVersion = existing.SchemaVersion
+			}
+			if manifest.ApplicationBuild == "" {
+				manifest.ApplicationBuild = existing.ApplicationBuild
+			}
+			if manifest.ConfigFingerprint == "" {
+				manifest.ConfigFingerprint = existing.ConfigFingerprint
+			}
+			if manifest.RootDirID == "" {
+				manifest.RootDirID = existing.RootDirID
+			}
+			if manifest.BootID == "" {
+				manifest.BootID = existing.BootID
+			}
+			if manifest.Mode == "" {
+				manifest.Mode = existing.Mode
+			}
+			if manifest.Trigger == "" {
+				manifest.Trigger = existing.Trigger
+			}
+			if manifest.OutagePolicy == "" {
+				manifest.OutagePolicy = existing.OutagePolicy
+			}
+			if manifest.StartedAt.IsZero() {
+				manifest.StartedAt = existing.StartedAt
+			}
+			if manifest.Metadata.MatchNumber == 0 && existing.Metadata.MatchNumber > 0 {
+				manifest.Metadata = existing.Metadata
+			}
+		}
+	}
+
+	if manifest.SchemaVersion == 0 {
+		manifest.SchemaVersion = model.SchemaVersionManifest
+	}
+	if manifest.SessionID == "" {
+		manifest.SessionID = sessionID
+	}
+	if manifest.EndedAt != nil && !manifest.StartedAt.IsZero() && manifest.MonotonicDuration == 0 {
+		if d := manifest.EndedAt.Sub(manifest.StartedAt); d > 0 {
+			manifest.MonotonicDuration = d
+		}
+	}
+
+	// Recompute camera/segment/byte summaries from disk so session.json is always accurate.
+	if detail, err := inspectSessionDir(sessionID, sessionDir, false); err == nil {
+		cams := make(map[model.CameraID]model.CameraManifest, len(detail.CameraDetails))
+		for _, cd := range detail.CameraDetails {
+			cams[cd.CameraID] = model.CameraManifest{
+				CameraID:      cd.CameraID,
+				DisplayName:   cd.DisplayName,
+				SafeDirName:   cd.SafeDirName,
+				TotalAttempts: cd.TotalAttempts,
+				TotalSegments: cd.TotalSegments,
+				TotalBytes:    cd.TotalBytes,
+				TotalFrames:   cd.TotalFrames,
+				Status:        "finalized",
+			}
+		}
+		manifest.Cameras = cams
+		manifest.TotalSegments = detail.TotalSegments
+		manifest.TotalBytes = detail.TotalBytes
+	}
+
+	manifest.State = model.SessionClosed
 	manifest.Finalized = true
 	manifest.Interrupted = false
 	if err := WriteAtomicJSON(manifestPath, manifest); err != nil {

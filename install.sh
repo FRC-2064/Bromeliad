@@ -82,6 +82,13 @@ echo " > Recording to ${RECORDING_PATH}"
 read -r -p "Keep free space on disk [2GB]: " INPUT_MIN_FREE
 MIN_FREE="${INPUT_MIN_FREE:-2GB}"
 
+read -r -p "Recorder API port [5805]: " INPUT_HTTP_PORT
+HTTP_PORT="${INPUT_HTTP_PORT:-5805}"
+if ! [[ "${HTTP_PORT}" =~ ^[0-9]+$ ]]; then
+    die "HTTP port must be digits, got '${HTTP_PORT}'"
+fi
+echo " > Recorder API on port ${HTTP_PORT}"
+
 echo
 echo "Installing binary to ${INSTALL_DIR}/${BINARY_NAME}..."
 if systemctl is-active --quiet "${SERVICE_NAME}"; then
@@ -99,7 +106,7 @@ if ! id -u bromeliad >/dev/null 2>&1; then
 fi
 chown -R bromeliad:bromeliad "${RECORDING_PATH}" 2>/dev/null || true
 
-EXEC_ARGS="-path ${RECORDING_PATH}"
+EXEC_ARGS="-path ${RECORDING_PATH} -http :${HTTP_PORT}"
 if [ -n "${TEAM}" ]; then
     EXEC_ARGS="${EXEC_ARGS} -team ${TEAM}"
 fi
@@ -159,3 +166,4 @@ systemctl status "${SERVICE_NAME}" --no-pager || true
 echo
 echo "Follow the log with:  journalctl -u ${SERVICE_NAME} -f"
 echo "Recordings land in:   ${RECORDING_PATH}"
+echo "Kapok recorder URL:  http://$(hostname).local:${HTTP_PORT}"

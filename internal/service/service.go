@@ -19,19 +19,23 @@ import (
 
 // Service encapsulates the complete Bromeliad recording appliance runtime.
 type Service struct {
-	cfg         config.Config
-	clk         clock.Clock
-	reducer     *controller.Reducer
-	store       *storage.Store
-	registry    *discovery.Registry
-	adapter     *nt4input.Adapter
-	supervisors map[model.CameraID]*recorder.Supervisor
-	eventsChan  chan func()
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	mu          sync.Mutex
-	closed      bool
+	cfg          config.Config
+	clk          clock.Clock
+	reducer      *controller.Reducer
+	store        *storage.Store
+	registry     *discovery.Registry
+	adapter      *nt4input.Adapter
+	supervisors  map[model.CameraID]*recorder.Supervisor
+	eventsChan   chan func()
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	closed       bool
+	statusSubMu  sync.Mutex
+	statusSubs   map[uint64]chan model.ServiceStatus
+	nextStatusID uint64
+	lastStatus   model.ServiceStatus
 }
 
 // NewService instantiates all components and connects their event routing.
@@ -61,7 +65,9 @@ func NewService(cfg config.Config, clk clock.Clock) (*Service, error) {
 		eventsChan:  make(chan func(), 256),
 		ctx:         ctx,
 		cancel:      cancel,
+		statusSubs:  make(map[uint64]chan model.ServiceStatus),
 	}
+	svc.lastStatus = svc.reducer.Status()
 
 	adapter, err := nt4input.NewAdapter(
 		norm,
@@ -181,7 +187,9 @@ func (s *Service) tickerLoop() {
 			})
 		case <-statusTimer.C():
 			s.submit(func() {
-				_ = s.adapter.PublishStatus(s.reducer.Status())
+				st := s.reducer.Status()
+				_ = s.adapter.PublishStatus(st)
+				s.broadcastStatus(st)
 			})
 		}
 	}
@@ -242,13 +250,92 @@ func (s *Service) applyEffects(effects []controller.Effect) {
 			sup.ApplyDesired(d)
 		case controller.EffectNotifyStatus:
 			_ = s.adapter.PublishStatus(eff.Status)
+			s.broadcastStatus(eff.Status)
 		}
 	}
 }
 
-// Status returns a point-in-time status snapshot.
+// Status returns a thread-safe point-in-time status snapshot.
 func (s *Service) Status() model.ServiceStatus {
-	return s.reducer.Status()
+	s.statusSubMu.Lock()
+	st := s.lastStatus
+	s.statusSubMu.Unlock()
+	return st
+}
+
+// Store returns the underlying recording storage store.
+func (s *Service) Store() *storage.Store {
+	return s.store
+}
+
+// Config returns the effective normalized service configuration.
+func (s *Service) Config() config.Config {
+	return s.cfg
+}
+
+// SetMode overrides the operating mode (auto, force, off) on the service event loop.
+func (s *Service) SetMode(mode model.Mode) (model.ServiceStatus, error) {
+	switch mode {
+	case model.ModeAuto, model.ModeForce, model.ModeOff:
+	default:
+		return model.ServiceStatus{}, fmt.Errorf("invalid recording mode %q", mode)
+	}
+	done := make(chan model.ServiceStatus, 1)
+	s.submit(func() {
+		s.applyEffects(s.reducer.HandleModeOverride(mode))
+		st := s.reducer.Status()
+		s.broadcastStatus(st)
+		done <- st
+	})
+	select {
+	case st := <-done:
+		return st, nil
+	case <-time.After(3 * time.Second):
+		return s.Status(), fmt.Errorf("timed out updating recording mode")
+	case <-s.ctx.Done():
+		return s.Status(), fmt.Errorf("service shutting down")
+	}
+}
+
+// SubscribeStatus registers a channel that receives live ServiceStatus snapshots.
+func (s *Service) SubscribeStatus() (<-chan model.ServiceStatus, func()) {
+	s.statusSubMu.Lock()
+	s.nextStatusID++
+	id := s.nextStatusID
+	ch := make(chan model.ServiceStatus, 16)
+	s.statusSubs[id] = ch
+	s.statusSubMu.Unlock()
+
+	return ch, func() {
+		s.statusSubMu.Lock()
+		if c, ok := s.statusSubs[id]; ok {
+			delete(s.statusSubs, id)
+			close(c)
+		}
+		s.statusSubMu.Unlock()
+	}
+}
+
+func (s *Service) broadcastStatus(st model.ServiceStatus) {
+	s.statusSubMu.Lock()
+	s.lastStatus = st
+	// Keep nonblocking sends synchronized with subscriber cancellation and close.
+	defer s.statusSubMu.Unlock()
+	for _, ch := range s.statusSubs {
+		select {
+		case ch <- st:
+		default:
+			// Drop oldest stale snapshot if subscriber is slow
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- st:
+			default:
+			}
+		}
+	}
 }
 
 // Close gracefully stops recording, supervises process exits, commits manifests, and closes NT.

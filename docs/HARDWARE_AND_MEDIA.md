@@ -1,46 +1,38 @@
-# Hardware and media decision
+# Picking a board and a drive for Bromeliad
 
-**Recommendation, not a measured board ranking:** start with the **Orange Pi 5, 16 GB**, a board-supported stable **Armbian Minimal Debian 13** image, wired Ethernet, good cooling/power, and tested recording storage. Record existing CameraServer **MJPEG by stream copy to Matroska**. Do **not** add live transcoding just because either SoC advertises media/AI acceleration.
+If we take a 100 KiB JPEG 15 times a second and do that with two cameras, we end up with about 527 MiB in three minutes. That's before we account for the time we're sitting on the field waiting for the match to start. For what we're doing, how fast we can write to the drive and how much space we have on it matter a lot more than whether the board has 16 GB of RAM.
 
-The confirmed **RUBIK Pi 3** is a legitimate second candidate, using its **board-specific Ubuntu Server 24.04 LTS image and matching boot firmware**. If it is already available and reliable, test it before buying another board. A final choice depends more on working drivers, storage/network/power and the actual workload than on this service needing 16 GB of RAM.
+## What we'd start with
 
-## 1. Candidate profiles
+The first setup to try is the 16 GB Orange Pi 5 running a stable Armbian Minimal Debian 13 image, wired Ethernet and a dedicated recording drive. If we already have a RUBIK Pi 3, it makes sense to test it before buying another board. We don't have measurements comparing the two on the robot.
 
-| Concern | Orange Pi 5, 16 GB | RUBIK Pi 3 |
-|---|---|---|
-| Board identification | Exact Orange Pi 5/revision, not implicitly 5 Plus/5B/another RK3588-family board | Confirmed Pi 3; record actual revision/RAM/storage, not just SoC family |
-| Proposed OS | Board-specific Armbian stable Minimal CLI, Debian 13/Trixie; choose and record exact kernel/image | Canonical's RUBIK Pi 3 Ubuntu 24.04 Server image plus matching firmware; not generic ARM64 or an RB3 image |
-| Initial media acceleration | None required for MJPEG stream copy | None required for MJPEG stream copy; NPU is not a video encoder |
-| Deployment dependencies | Go application, tested distro FFmpeg/ffprobe, systemd, working NIC/storage | Same, plus the correct vendor/Canonical boot/driver combination |
-| Reasons to prefer | Provisional simpler fit for a conventional headless recorder; owner has specified a 16 GB unit | Existing availability/support familiarity, or a separately justified future Qualcomm/vision workload |
-| Unproven | Sustained multi-camera throughput, worst-scene disk rate, thermals, idle power/wakeups, power-loss behavior | Same; advertised accelerator performance is not an FFmpeg encoding result |
+| Board | Image to try | What to check |
+| --- | --- | --- |
+| Orange Pi 5 | [Armbian Minimal for the Orange Pi 5](https://armbian.com/boards/orangepi5) | Check the exact revision, storage connector and kernel. The 5, 5B and 5 Plus have different hardware. |
+| RUBIK Pi 3 | [Canonical's Ubuntu Server 24.04 image and matching boot firmware](https://ubuntu.com/download/qualcomm-iot) | Use the RUBIK Pi 3 downloads and check the drivers for the network and recording drive. |
 
-An Arch server is possible but not the recommended competition-appliance baseline: rolling updates and board/media-driver maintenance add another release variable. Supporting Arch means testing its exact kernel/userspace profile, not inheriting Debian/Ubuntu results. Do controlled security updates and planned reboot windows; do not update or tune media drivers on match day.
+Both need systemd and a working FFmpeg build. Install ffprobe as well so we can inspect the files. If you use Arch, test that kernel and set of packages separately. Record the image, firmware, kernel and FFmpeg version that worked so we can reproduce the setup after an update.
 
-### Physical installation checklist
+## How much space do we need?
 
-- Stable regulated robot-compatible supply with adequate transient margin; appropriate wiring/connectors and brownout behavior. Validate the actual power arrangement.
-- Sustained cooling under the intended enclosure/ambient temperature; observe throttling rather than assume a heatsink is enough.
-- Reliable recording media with measured sustained write behavior and adequate capacity. SSD/NVMe or quality supported external storage may be preferable; verify board interface, enclosure, power and mount behavior. Do not assume every board variant exposes the same connector.
-- Wired camera/recorder traffic on the robot LAN where possible. Draw the actual route: recording should not accidentally pull every video stream over the Driver Station radio link. Include roboRIO/camera-server load and field network rules in the test.
-- Stable mount identity and no fallback into the boot/root filesystem when a recording drive disappears.
-- Headless, dedicated unprivileged service; reliable way to retrieve footage/status in the pit. Storage export/backup remains an operator procedure, not cloud upload in v1.
-- Record board/OS/kernel/firmware, FFmpeg build/configuration, storage/filesystem, power/cooling and camera configurations in each validation report. Revalidate changes that affect these assumptions.
+The numbers above are an example. Point the cameras at a moving robot and a busy field and compare the file sizes to what you got looking at a wall in the shop. Even at the same resolution and frame rate the JPEGs can be quite a bit larger.
 
-## 2. Copy first, encode only for a demonstrated reason
+```text
+video bytes ≈ average JPEG bytes × frames per second × cameras × seconds
+GB per hour ≈ combined incoming Mbit/s × 0.45
+```
 
-| Approach | Benefits | Costs / prerequisites | Initial disposition |
-|---|---|---|---|
-| MJPEG → MJPEG/Matroska stream copy | No re-encoding quality loss; low media CPU; works with existing CameraServer advertisements | Potentially large files; not broadly browser/phone-native; timestamps require care | **Recommended initial profile** |
-| Camera-native H.264 → container copy | Can reduce both camera-network traffic and disk usage without recorder encoding | Camera must provide it; transport/discovery/keyframes/timestamps need a new tested profile | Future option, not an automatic fallback |
-| MJPEG → H.264 on the board | Smaller stored files, potentially easier distribution | Decode + encode cost, heat/power, latency, quality loss, encoder-driver/FFmpeg integration; does NOT reduce incoming MJPEG network traffic | Only after measurements establish a requirement |
-| Offline conversion on a workstation | Recording stays simple; choose distribution format/quality later | Extra workflow/storage; not immediately browser-ready on the robot | Recommended when MP4 is needed |
+That example works out to about 10.3 GiB per hour. If the cameras have different settings, calculate each separately and add them. Include practice, time attached to the field, the 20 second linger, logs, filesystem overhead and the free space reserve. Budget for the longest stretch between trips back to the pit PC.
 
-“Hardware supports H.264” is insufficient. Validate the deployed encoder name/API, exact FFmpeg build, kernel/firmware/device access, concurrent camera throughput, memory copies, quality, thermals and recovery. The presence of an NPU is not a reason to choose either board for this recorder. There is no board-specific encoder backend in initial v1.
+Bromeliad asks FFmpeg to start a new segment about every 300 seconds. This keeps the stream open between files. Shorter segments give us more files to manage and potentially less footage in the last unfinished file. The target duration doesn't guarantee a maximum file size or how much we can recover after losing power.
 
-Matroska/MJPEG is suitable for ffplay/VLC-style playback and some editors, but do not promise native browser or every mobile-player support. Select and test the team's actual retrieval/player workflow. A truncated Matroska file may be partially readable; it is not unconditionally safe or guaranteed seekable.
+## Why keep the MJPEG?
 
-Example workstation conversion (manual, preserves the source and refuses to overwrite output):
+CameraServer is already sending us compressed images. [The recorder](../internal/recorder/args.go) uses `-c:v copy` to put those frames in a Matroska file. Converting that stream to H.264 on the robot would mean decoding and encoding each frame again. It could save disk space, but we'd have already sent the same amount of data over Ethernet.
+
+If network traffic is the issue, measure the camera stream first. A camera that sends H.264 directly could reduce both bandwidth and disk use. We'd need to test discovery, transport, timestamps and keyframes before using it with Bromeliad. The current recording profile assumes MJPEG. Neither board needs an NPU for this, and we'd have to test the actual hardware encoder with our drivers and FFmpeg build before relying on it.
+
+Try the MKV in VLC or ffplay. For a browser or a phone, the pit dashboard can convert a synced clip. To do the same thing by hand on a PC with libx264 available, substitute the filenames below.
 
 ```sh
 ffmpeg -n -i INPUT.mkv -map 0:v:0 -an \
@@ -48,54 +40,26 @@ ffmpeg -n -i INPUT.mkv -map 0:v:0 -an \
   -movflags +faststart OUTPUT.mp4
 ```
 
-Availability of libx264 and the input's dimensions/timing must be checked on that workstation. Encoding is a derived export, not repair of missing frames or proof of exact source timing.
+This leaves the MKV alone and refuses to overwrite an existing MP4. Play the export on the device you'll actually use. Re-encoding can't recover missing frames.
 
-## 3. Capacity: measure the camera stream, not just resolution
+## What we've tested so far
 
-Useful estimates (before container/log/metadata/filesystem headroom):
+An earlier test on a Linux AMD64 laptop used FFmpeg n9.0.2 and a local HTTP server repeating a 160×120 JPEG about 12 times a second. Both runs below used wall-clock input timestamps and lasted roughly three seconds.
 
-```text
-bytes ≈ measured average JPEG bytes/frame × observed frames/s × cameras × seconds
-GB/hour ≈ total input Mbit/s × 0.45       # decimal GB
-```
+| How FFmpeg stopped | Exit | Frames counted by ffprobe | Container duration | File size |
+| --- | ---: | ---: | ---: | ---: |
+| Pressed `q` | 0 | 37 | 3.04 s | 220,458 bytes |
+| SIGKILL | -9 | 35 | Missing | 207,905 bytes |
 
-Illustrative **not measured on either board**: 100 KiB/JPEG × 15 FPS × 2 cameras × 180 seconds is about **527 MiB** of video. Continuous recording at that rate is about **10.3 GiB/hour**. A field-attached window can be much longer than the enabled match; add linger, retries and practice recording. Image complexity/quality can change JPEG sizes greatly at the same resolution/FPS.
+With the default input timestamps, an earlier run reported 1.48 seconds for 37 frames captured over about three seconds. That's a pretty big difference if we're trying to line up the video with a robot log. Wall-clock timestamps got closer here, but they tell us when the frames arrived. The camera took the pictures earlier.
 
-Measure typical and worst-scene aggregate bitrate, startup bursts, reserve/stop headroom, filesystem space/inodes, and required matches/days retained. Determine numerical budgets from those measurements; RAM capacity alone says little about storage endurance or network load. Compression on the recorder saves disk but not the incoming network bandwidth. Camera-native bitrate changes affect both, and must be configured explicitly outside Bromeliad rather than silently degrading driver-camera quality.
+We could read frames after killing FFmpeg. The laptop and drive still had power, so this doesn't tell us what happens when we turn off the robot. We also haven't established either board's throughput or tested the service's shutdown sequence with that experiment.
 
-Proposed segmentation is **300 seconds**, with a separate finite file-size/storage watchdog. Thirty-second segments were considered for smaller repair units, but produce more files/checkpoints; this remains an owner-adjustable D5 tradeoff. A duration target is not an exact byte cap or an exact maximum power-loss window. Prefer continuous-input segment muxing; routine process restarts introduce avoidable gaps.
+## Before putting it on the robot
 
-## 4. Desktop evidence collected during specification work
+1. Record the board revision, drive, filesystem, power supply, cooling, enclosure and camera settings. Check that the drive mounts where expected and that a missing drive won't leave us filling the boot disk.
+2. Check [what WPILib publishes](WPILIB_INPUT_PROFILE.md) and trace the route from each camera to the recorder. Keep video on the wired robot network. Check the load on the camera servers, roboRIO and network with every camera running.
+3. Record a full session under load. Measure the delay to the first frame, CPU and memory use, temperature, throttling, write rate and space left. Compare the clip duration to elapsed time and check playback on the pit PC.
+4. On a bench setup with a spare drive, test a dropped stream, a NetworkTables disconnect, a service restart and loss of power separately. Check the gaps, the last playable clip and the next recording. Agree on how much loss the team can live with before using the setup at an event.
 
-On the development **Linux AMD64 laptop**, installed FFmpeg **n9.0.2**, a synthetic localhost HTTP multipart source sent repeated **160×120 JPEGs at approximately 12 FPS**. Two roughly three-second recordings used MJPEG stream copy into Matroska with wall-clock input timestamps. Children were bounded and reaped; files/probe JSON and a reproducer were retained outside the repository.
-
-| Case | Child exit | ffprobe counted frames | Reported container duration | File size |
-|---|---:|---:|---:|---:|
-| Graceful `q` stop | 0 | 37 | 3.04 s | 220,458 bytes |
-| SIGKILL | -9 | 35 | absent | 207,905 bytes |
-
-A prior default-input-timestamp experiment reported **1.48 seconds for 37 frames captured over roughly three seconds**. This demonstrates why inferred multipart-MJPEG timestamps must be tested rather than assuming the file duration is right. Wall-clock input timestamps improved this small experiment; they are local arrival timing, not sensor exposure time, and require separate clock-step/jitter/reconnect tests.
-
-**This proves only a small desktop smoke case.** It did not exercise a real CameraServer, the target OS FFmpeg versions, multiple cameras, segment muxing, reconnect options, hardware encoders, full playback/decode validation, filesystem durability, actual power cuts, or either physical board. Graceful `q` is not yet a test of the service's SIGINT/TERM shutdown path. A file readable after SIGKILL is not evidence it survives removal of device power.
-The service must allocate exclusively and never overwrite recordings. No application or board performance budget is inferred from this smoke run.
-
-## 5. Remaining board decision gate
-
-Supply or measure:
-
-1. Which physical board is available first, exact OS image/firmware and storage/power/cooling setup.
-2. Robot WPILib version/input profile; see [verified source contracts](WPILIB_INPUT_PROFILE.md).
-3. Camera count/models, stream protocols, resolution/FPS/quality and worst-scene bitrate. Are all sources CameraServer MJPEG, or do any already provide H.264?
-4. Desired recording window, outage behavior, retention duration/capacity and playback/export workflow.
-5. Approved limits for control-to-first-frame latency, restart gap, aggregate CPU/RSS, disk/network rate, thermal throttling, idle wakeups and recoverable footage loss.
-6. Board access or owner-run test procedure. No private keys/passwords are required in chat.
-
-Run the full application test plan on the selected physical board. If both profiles are advertised as validated, execute both; do not reuse Orange Pi measurements as RUBIK evidence. Reproduce under the intended competing robot/camera/network/disk workload, not just idle synthetic streams.
-
-## Sources checked 2026-09-28
-
-- [Armbian Orange Pi 5 board page](https://armbian.com/boards/orangepi5): board-specific stable Minimal image recommendations/checksum links. Exact images and kernels can change; freeze the image actually installed.
-- [Canonical Qualcomm IoT downloads](https://ubuntu.com/download/qualcomm-iot): separate RUBIK Pi 3 Ubuntu 24.04 Server and boot firmware downloads. Do not substitute another Qualcomm board's image.
-- [FFmpeg formats](https://ffmpeg.org/ffmpeg-formats.html): Matroska, segment muxer, flushing behavior.
-- [FFmpeg protocols](https://ffmpeg.org/ffmpeg-protocols.html): HTTP/reconnect/read-timeout options. Options and semantics are version/build-dependent; validate on each deployed distro build.
-- [WPILib source profile](WPILIB_INPUT_PROFILE.md): versioned camera advertisements and control/metadata contracts, separate from the NT4 wire protocol pin.
+For the FFmpeg options, see the [segment muxer and Matroska documentation](https://ffmpeg.org/ffmpeg-formats.html) and [HTTP protocol options](https://ffmpeg.org/ffmpeg-protocols.html). Check them against the build installed on the board.

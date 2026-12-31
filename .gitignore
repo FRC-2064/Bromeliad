@@ -2,6 +2,8 @@
 /bromeliad
 /Bromeliad
 /bromeliad-linux-*
+/bromeliad-darwin-*
+/bromeliad-windows-*
 *.exe
 checksums.txt
 
