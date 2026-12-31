@@ -12,16 +12,40 @@ Keep your recording directory and NetworkTables settings when upgrading. Bromeli
 
 ## Installing it on the robot
 
+### Prepare the coprocessor
+
+1. Flash a 64-bit Linux image with systemd. Try Raspberry Pi OS Lite on a Raspberry Pi 4 or 5, or Armbian Minimal on an Orange Pi 5. Check the [board and drive guide](docs/HARDWARE_AND_MEDIA.md) for other options.
+2. Use a regulated supply rated for your board and drive. Connect Ethernet to the robot network and give the board a unique address on the team subnet. Write down that address for Kapok.
+3. If you use an external SSD, configure it to mount at boot before Bromeliad starts. Check the mount with `findmnt -T /mnt/ssd` (substitute your mount point) so recordings land on the intended drive.
+4. Log in over SSH. On Debian-based images, install the tools for recording and checking the API.
+
+```sh
+sudo apt update
+sudo apt install -y ffmpeg curl
+```
+
+### Install and verify the recorder
+
+Use the binary and installer from the same [release](https://github.com/FRC-2064/Bromeliad/releases). For the current source version, build on a development machine from the repository root and copy both files to the board. This example assumes a 64-bit ARM board and SSH access as `pi@bromeliad.local`.
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bromeliad-linux-arm64 .
+scp bromeliad-linux-arm64 install.sh pi@bromeliad.local:
+```
+
 Put [install.sh](install.sh) and the matching Linux binary in the same directory on the coprocessor. Use `bromeliad-linux-arm64` for a 64-bit Orange Pi 5 or RUBIK Pi 3 and `bromeliad-linux-amd64` for x86-64. On a systemd machine, run the following from that directory.
 
 ```sh
 sudo bash install.sh
+systemctl is-active bromeliad
 journalctl -u bromeliad -f
 ```
 
 Enter `2064` when it asks for the team. Leaving it blank on a fresh install points NetworkTables at localhost for simulation. Give it a dedicated recording directory. The installer changes ownership of that directory and everything in it to the `bromeliad` service account. It defaults to `/var/lib/bromeliad/recordings`.
 
 The script checks for FFmpeg, installs `/usr/local/bin/bromeliad`, writes [the systemd service](install.sh) and starts it. Check `systemctl cat bromeliad` after an update. The installer rewrites the unit and currently asks how much space to leave free without passing that answer to the recorder. The default reserve is 2 GiB.
+
+Press Ctrl+C to stop following the logs. From the pit PC, [check the status API](#getting-the-video-back) and verify that Kapok can retrieve a completed test recording.
 
 For more control, start with [bromeliad.example.json](bromeliad.example.json). Run this from a checkout with a local build and FFmpeg on your path.
 
